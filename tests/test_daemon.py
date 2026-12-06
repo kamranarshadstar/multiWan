@@ -215,3 +215,49 @@ def test_short_rekey_is_not_a_disconnect(env):
     wifi.never_associate.add("wlan0")
     run(r, clock, 30)
     assert a.state != ACTIVE
+
+
+def test_actions_reconnect_rotate_and_reapply(env):
+    r, db, clock, wifi, net, *_ = env(interval=0)
+    run(r, clock, 6)
+    mac = r.adapters["wlan0"].mac
+    db.queue_action("reconnect", "wlan0")
+    db.queue_action("reapply", "")
+    db.queue_action("rotate", "nope0")
+    run(r, clock, 1)
+    assert r.adapters["wlan0"].state != ACTIVE
+    run(r, clock, 6)
+    assert r.adapters["wlan0"].state == ACTIVE and r.adapters["wlan0"].mac == mac  # MAC kept on reconnect
+    res = {a["action"]: a for a in db.recent_actions()}
+    assert res["reconnect"]["status"] == "done" and res["reapply"]["status"] == "done"
+    assert res["rotate"]["status"] == "failed"
+    db.queue_action("rotate", "wlan1")
+    run(r, clock, 10)
+    assert r.adapters["wlan1"].last_rot_at
+
+
+def test_diagnostics_action_runs_in_background(env, monkeypatch):
+    import multiwan.daemon as d
+    monkeypatch.setattr(d, "adapter_diagnostics", lambda info, *a: [{"name": "x", "status": "ok", "detail": "",
+                                                                       "ms": 0, "hint": ""}])
+    monkeypatch.setattr(d, "system_diagnostics", lambda *a, **k: [{"name": "y", "status": "warn", "detail": "",
+                                                                    "ms": 0, "hint": ""}])
+    r, db, clock, *_ = env()
+    run(r, clock, 6)
+    db.queue_action("diagnose", "all")
+    run(r, clock, 1)
+    r._diag_thread.join(5)
+    import json
+    act = db.recent_actions()[0]
+    rep = json.loads(act["result"])
+    assert act["status"] == "done" and rep["status"] == "warn" and len(rep["adapters"]) == 2
+
+
+def test_self_heal_restores_missing_rules(env):
+    r, db, clock, wifi, net, *_ = env()
+    run(r, clock, 6)
+    net.table_loaded = lambda: False
+    applied = len(net.rulesets)
+    net.apply_ruleset = lambda wans, force=False: net.rulesets.append(["forced"]) or True
+    fixed = r.self_heal()
+    assert "nftables table was missing" in fixed and len(net.rulesets) == applied + 1

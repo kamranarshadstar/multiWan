@@ -51,7 +51,15 @@ The full design spec is in [`ROUTER_HANDOFF.md`](ROUTER_HANDOFF.md).
   unmanaged in NetworkManager. Missing packages appear in the Web UI.
 - **SQLite** with WAL, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000` and
   `BEGIN IMMEDIATE` for writes. The daemon and the Web UI run as separate processes.
-- **Web UI** (Python standard library only). Shows a card per adapter (state, MAC,
+- **Diagnostics and repair.** One click runs a step-by-step test per adapter: Wi-Fi
+  link, DHCP lease, routes, gateway ping, internet (TCP), DNS and path MTU. Each step shows
+  where a connection breaks and how to fix it. Buttons reconnect an adapter, rotate its
+  MAC or re-apply all network rules. Every minute, self-repair restores missing nftables
+  tables, ip rules, per-WAN routes, IPv4 forwarding and the Web UI firewall opening, and
+  logs each fix.
+- **Web UI** (Python standard library only). Tabs for Overview, Diagnostics, Health, Logs and
+  Settings. Each adapter card has live download/upload bars and a 60-second graph,
+  updated every second. Shows a card per adapter (state, MAC,
   IP/gateway, channel/frequency, signal, mark/table, connections, traffic, last/next
   rotation, errors) with a *Rotate MAC now* button. It also shows the build-health
   checks, the logs (filterable), and the SSID, password, band and rotation settings. The

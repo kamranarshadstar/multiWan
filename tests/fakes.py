@@ -135,6 +135,7 @@ class FakeNet:
     def flush_conns(self, mark): self.flushed.append(mark); self.conns[mark] = 0
     def table_loaded(self): return True
     def has_suppress_rule(self): return True
+    def ensure_base_rules(self): return True
     def route_ok(self, w): return True
     def teardown_all(self, slots): pass
 

@@ -43,7 +43,7 @@ def test_parse_iw_link():
 """
     info = parse_iw_link(text)
     assert info == {"connected": True, "bssid": "aa:bb:cc:dd:ee:ff", "ssid": "Upstream", "freq_mhz": 5180,
-                    "signal_dbm": -61, "tx_bitrate": "433.3 MBit/s VHT-MCS 9 80MHz short GI VHT-NSS 1",
+                    "signal_dbm": -61, "tx_bitrate": "433.3 MBit/s VHT-MCS 9 80MHz short GI VHT-NSS 1", "link_mbps": 433.3,
                     "channel": 36}
     assert parse_iw_link("Not connected.") == {"connected": False}
     assert freq_to_channel(2437) == 6 and freq_to_channel(5745) == 149 and freq_to_channel(2484) == 14

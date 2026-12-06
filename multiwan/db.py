@@ -5,6 +5,7 @@ Shared by the daemon and the Web UI (separate processes).
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
@@ -67,12 +68,29 @@ CREATE TABLE IF NOT EXISTS logs (
 );
 CREATE INDEX IF NOT EXISTS logs_created_idx ON logs(created_at);
 CREATE INDEX IF NOT EXISTS logs_level_idx ON logs(level);
+
+CREATE TABLE IF NOT EXISTS actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'done', 'failed')),
+    result TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    finished_at REAL
+);
 """
+
+# Columns added after the first release: (table, column, definition)
+MIGRATIONS = [
+    ("adapters", "link_mbps", "REAL"),
+]
+
+ACTIONS = ("diagnose", "reconnect", "rotate", "reapply")
 
 ADAPTER_COLUMNS = (
     "driver", "phy", "perm_mac", "mac", "ipv4", "gateway", "dns", "freq_mhz", "channel",
     "signal_dbm", "state", "slot", "mark", "route_table", "active_conns", "rx_bytes",
-    "tx_bytes", "last_rot_at", "next_rot_at", "error_count", "last_error", "present",
+    "tx_bytes", "last_rot_at", "next_rot_at", "error_count", "last_error", "present", "link_mbps",
 )
 
 LEVELS = ("debug", "info", "warning", "error")
@@ -123,6 +141,10 @@ class Database:
     def init_schema(self) -> None:
         c = self.conn()
         c.executescript(SCHEMA)
+        for table, col, decl in MIGRATIONS:
+            cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+            if col not in cols:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
         with self.write() as w:
             w.execute("INSERT OR IGNORE INTO wifi_config (id, updated_at) VALUES (1, ?)", (time.time(),))
         # the Wi-Fi password lives here: owner-only permissions
@@ -225,6 +247,45 @@ class Database:
             w.execute(
                 "DELETE FROM logs WHERE id <= (SELECT COALESCE(MAX(id), 0) - ? FROM logs)", (keep,)
             )
+
+
+    # -- actions (Web UI -> daemon queue) ----------------------------------
+    def queue_action(self, action: str, target: str = "") -> int:
+        if action not in ACTIONS:
+            raise ValueError(f"unknown action {action!r}")
+        with self.write() as w:
+            dup = w.execute("SELECT id FROM actions WHERE action=? AND target=? AND status IN ('queued','running')",
+                            (action, target)).fetchone()
+            if dup:
+                return dup[0]
+            cur = w.execute("INSERT INTO actions (action, target, created_at) VALUES (?,?,?)",
+                            (action, target, time.time()))
+            return cur.lastrowid
+
+    def take_actions(self, exclude: tuple = ()) -> List[Dict[str, Any]]:
+        """Claim queued actions (marks them running). ``exclude`` action names stay queued."""
+        with self.write() as w:
+            rows = [dict(r) for r in w.execute("SELECT * FROM actions WHERE status='queued' ORDER BY id")]
+            rows = [r for r in rows if r["action"] not in exclude]
+            for r in rows:
+                w.execute("UPDATE actions SET status='running' WHERE id=?", (r["id"],))
+        return rows
+
+    def finish_action(self, action_id: int, ok: bool, result: Any) -> None:
+        text = result if isinstance(result, str) else json.dumps(result)
+        with self.write() as w:
+            w.execute("UPDATE actions SET status=?, result=?, finished_at=? WHERE id=?",
+                      ("done" if ok else "failed", text, time.time(), action_id))
+
+    def recent_actions(self, limit: int = 30) -> List[Dict[str, Any]]:
+        return self.query("SELECT * FROM actions ORDER BY id DESC LIMIT ?", (max(1, min(int(limit), 200)),))
+
+    def reset_running_actions(self) -> None:
+        """At daemon start nothing can be running: fail leftovers from a crash."""
+        with self.write() as w:
+            w.execute("UPDATE actions SET status='failed', result='daemon restarted', finished_at=? "
+                      "WHERE status IN ('queued','running')", (time.time(),))
+            w.execute("DELETE FROM actions WHERE id <= (SELECT COALESCE(MAX(id),0) - 500 FROM actions)")
 
 
 def validate_wifi(ssid: str, psk: Optional[str], band: str, interval: int, stagger: int) -> None:

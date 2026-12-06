@@ -80,6 +80,10 @@ def parse_iw_link(text: str) -> Dict[str, object]:
                 pass
         elif s.startswith("tx bitrate:"):
             info["tx_bitrate"] = s[11:].strip()
+            try:
+                info["link_mbps"] = float(info["tx_bitrate"].split()[0])
+            except (ValueError, IndexError):
+                pass
     if "freq_mhz" in info:
         info["channel"] = freq_to_channel(int(info["freq_mhz"]))  # type: ignore[arg-type]
     return info

@@ -31,11 +31,12 @@ from typing import Callable, Dict, List, Optional
 
 from .bootstrap import Bootstrap, open_lan_tcp_port, persist_firewalld_zone, persist_nm_unmanaged
 from .config import Config, load_config
+from .diagnostics import adapter_diagnostics, summarize, system_diagnostics
 from .db import Database, DbLogger
 from .lan_manager import (LanManager, choose_lan_cidr, detect_lan_iface, ethernet_candidates,
                           remember_lan_cidr, remember_lan_iface)
 from .net_engine import NetEngine, WanSpec, slot_mark, slot_table
-from .util import Runner
+from .util import Runner, read_file
 from .wifi_manager import Lease, WifiManager, random_mac
 
 NEW, IDLE, ASSOCIATING, DHCP, HEALTHCHECK = "new", "idle", "associating", "dhcp", "healthcheck"
@@ -49,6 +50,7 @@ LINK_CHECK_SEC = 5
 ASSOC_GRACE_SEC = 20
 METRICS_SEC = 5
 BUILD_CHECK_SEC = 60
+FIREWALL_RECHECK_EVERY = 5  # build-check rounds between Web UI firewall re-checks
 HEALTHCHECK_WINDOW_SEC = 30
 HEALTHCHECK_RETRY_SEC = 3
 DEGRADED_GIVEUP_SEC = 300
@@ -146,6 +148,11 @@ class Router:
         self.nm_persist: Optional[Callable[[List[str]], object]] = None
         self._nm_names: set = set()
         self._host_dns: Dict[str, tuple] = {}
+        self.bootstrap: Optional[Bootstrap] = None
+        self.open_ui_port: Optional[Callable[[], object]] = None
+        self._diag_thread: Optional[threading.Thread] = None
+        self._build_rounds = 0
+        self.repairs = 0
 
     # ------------------------------------------------------------------ utils
     def _default_health(self, a: Adapter) -> bool:
@@ -523,7 +530,7 @@ class Router:
                 ipv4=a.lease.ip if a.lease else "", gateway=a.lease.gateway if a.lease else "",
                 dns=" ".join(a.lease.dns) if a.lease else "",
                 freq_mhz=a.link.get("freq_mhz"), channel=a.link.get("channel"),
-                signal_dbm=a.link.get("signal_dbm"),
+                signal_dbm=a.link.get("signal_dbm"), link_mbps=a.link.get("link_mbps"),
                 state=("rotating:" + a.state) if a.rotating and a.state != ROTATING else a.state,
                 slot=a.slot, mark=a.mark, route_table=a.table, active_conns=a.active_conns,
                 rx_bytes=a.rx_bytes, tx_bytes=a.tx_bytes, last_rot_at=a.last_rot_at,
@@ -541,6 +548,10 @@ class Router:
             return
         self.next_build_check = now + BUILD_CHECK_SEC
         db = self.db
+        fixed = self.self_heal()
+        db.set_build_check("self_repair", "warn" if fixed else "ok",
+                           ("repaired just now: " + "; ".join(fixed)) if fixed else
+                           f"no drift found; {self.repairs} repair(s) since start")
         jm = db.journal_mode()
         db.set_build_check("sqlite", "ok" if jm == "wal" else "fail", f"journal_mode={jm}, busy_timeout=5000")
         db.set_build_check("nftables", "ok" if self.net.table_loaded() else "fail",
@@ -570,6 +581,120 @@ class Router:
         if bootstrap:
             bootstrap.check_sysctls()
         db.prune_logs()
+
+    # -------------------------------------------------------------- actions
+    def process_actions(self, now: float) -> None:
+        """Run actions queued by the Web UI (diagnose, reconnect, rotate, reapply)."""
+        busy = ("diagnose",) if self._diag_thread and self._diag_thread.is_alive() else ()
+        for act in self.db.take_actions(exclude=busy):
+            name, target = act["action"], act["target"]
+            try:
+                if name == "diagnose":
+                    self._start_diagnostics(act["id"], target)
+                    busy = ("diagnose",)
+                    continue
+                if name == "reapply":
+                    self.db.finish_action(act["id"], True, self.reapply_network("requested from the Web UI"))
+                    continue
+                a = self.adapters.get(target)
+                if a is None:
+                    self.db.finish_action(act["id"], False, f"adapter {target} is not present")
+                elif name == "reconnect":
+                    if a.rotating:
+                        self._end_rotation(a, now, success=False)
+                    self._detach(a)
+                    a.mac_randomized = True  # keep the current MAC
+                    a.error_count = 0
+                    a.last_error = ""
+                    self._set_state(a, NEW)
+                    self.log.info(f"{a.iface}: reconnect requested from the Web UI")
+                    self.db.finish_action(act["id"], True, f"{a.iface} is reconnecting")
+                elif name == "rotate":
+                    a.rotate_requested = True
+                    self.log.info(f"{a.iface}: manual MAC rotation requested")
+                    self.db.finish_action(act["id"], True,
+                                          f"{a.iface} will rotate its MAC as soon as no other adapter is rotating")
+            except Exception as exc:
+                self.db.finish_action(act["id"], False, f"error: {exc!r}")
+
+    def _start_diagnostics(self, action_id: int, target: str) -> None:
+        snaps = []
+        for a in sorted(self.adapters.values(), key=lambda x: x.slot):
+            if target in ("", "all", a.iface):
+                snaps.append((dict(iface=a.iface, state=a.state, ipv4=a.lease.ip if a.lease else "",
+                                   gateway=a.lease.gateway if a.lease else "",
+                                   dns=list(a.lease.dns) if a.lease else [], signal_dbm=a.link.get("signal_dbm"),
+                                   freq_mhz=a.link.get("freq_mhz"), driver=a.driver), a.spec()))
+        if target not in ("", "all") and not snaps:
+            self.db.finish_action(action_id, False, f"adapter {target} is not present")
+            return
+        cfg = self.cfg
+
+        def run() -> None:
+            try:
+                report: Dict[str, object] = {"started": time.time(), "adapters": []}
+                if target in ("", "all"):
+                    report["system"] = system_diagnostics(cfg.lan_iface, cfg.lan_ip, cfg.sysfs_net,
+                                                          db_path=cfg.db_path)
+                for info, spec in snaps:
+                    steps = adapter_diagnostics(info, self.r, self.wifi.wpa_state,
+                                                lambda spec=spec: self.net.route_ok(spec), cfg.health_targets)
+                    report["adapters"].append({"iface": info["iface"], "status": summarize(steps), "steps": steps})
+                parts = [s for a in report["adapters"] for s in a["steps"]] + list(report.get("system", []))
+                report["status"] = summarize(parts)
+                report["finished"] = time.time()
+                self.db.finish_action(action_id, True, report)
+                self.log.info(f"diagnostics for {target or 'all'}: {report['status']}")
+            except Exception as exc:
+                self.db.finish_action(action_id, False, f"diagnostics crashed: {exc!r}")
+
+        self._diag_thread = threading.Thread(target=run, name="diagnostics", daemon=True)
+        self._diag_thread.start()
+
+    # ---------------------------------------------------------- self-repair
+    def reapply_network(self, why: str) -> str:
+        """Rebuild everything the router programs into the kernel."""
+        done = []
+        if self.bootstrap and not self.bootstrap.apply_sysctls():
+            done.append("sysctls failed")
+        self.net.ensure_base_rules()
+        self.net.apply_ruleset([a.spec() for a in self.adapters.values()], force=True)
+        for a in self.adapters.values():
+            if a.state in (ACTIVE, DEGRADED) and a.lease:
+                self.net.sync_wan_routes(a.spec(), main_default=a.state == ACTIVE)
+        if not self.lan.has_ip():
+            self.lan.configure_interface()
+        if self.open_ui_port:
+            self.open_ui_port()
+        self.log.info(f"network rules re-applied ({why})")
+        return "sysctls, ip rules, nftables, per-WAN routes and LAN address re-applied" + \
+            (f"; {', '.join(done)}" if done else "")
+
+    def self_heal(self) -> List[str]:
+        """Detect drift (rules flushed by another tool, sysctl reset, ...) and repair it."""
+        if self.r.dry_run:
+            return []
+        fixed: List[str] = []
+        if not self.net.table_loaded():
+            self.net.apply_ruleset([a.spec() for a in self.adapters.values()], force=True)
+            fixed.append("nftables table was missing")
+        if not self.net.has_suppress_rule():
+            self.net.ensure_base_rules()
+            fixed.append("base ip rule was missing")
+        for a in self.adapters.values():
+            if a.state == ACTIVE and a.lease and not self.net.route_ok(a.spec()):
+                self.net.sync_wan_routes(a.spec(), main_default=True)
+                fixed.append(f"{a.iface} routes were missing")
+        if self.bootstrap and read_file("/proc/sys/net/ipv4/ip_forward", "1") != "1":
+            self.bootstrap.apply_sysctls()
+            fixed.append("IPv4 forwarding was off")
+        self._build_rounds += 1
+        if self.open_ui_port and self._build_rounds % FIREWALL_RECHECK_EVERY == 0:
+            self.open_ui_port()
+        for f in fixed:
+            self.log.warning(f"self-repair: {f}; fixed")
+        self.repairs += len(fixed)
+        return fixed
 
     # ------------------------------------------------------------- LAN port
     def check_lan(self, now: float) -> None:
@@ -625,6 +750,7 @@ class Router:
             self.check_lan(now)
             self.hotplug()
             self.persist_nm()
+            self.process_actions(now)
             self.schedule_rotation(now)
             for a in list(self.adapters.values()):
                 self.step(a, now)
@@ -683,6 +809,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     db = Database(cfg.db_path)
     db.init_schema()
     db.mark_all_adapters_absent()
+    db.reset_running_actions()
     log = DbLogger(db, "daemon")
     runner = Runner(dry_run=args.dry_run)
     log.info(f"multiwan daemon starting{' (dry-run)' if args.dry_run else ''}")
@@ -722,6 +849,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     wifi = WifiManager(cfg, runner, DbLogger(db, "wifi"))
     router = Router(cfg, db, runner, wifi, net, lan, log)
     router.lan_auto = lan_auto
+    router.bootstrap = boot
+    router.open_ui_port = lambda: open_lan_tcp_port(cfg.lan_iface, cfg.lan_ip, cfg.ui_port, runner,
+                                                    DbLogger(db, "bootstrap"))
     router.nm_persist = lambda names: persist_nm_unmanaged(names, runner, DbLogger(db, "bootstrap"))
 
     while not stop.is_set() and not router.restart_requested:

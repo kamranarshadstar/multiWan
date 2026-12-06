@@ -108,11 +108,54 @@ def test_web_ui_post_requires_same_origin(db, server):
     assert st == 200 and db.get_wifi_config()["ssid"] == "X"
     st, data = _req(server, "POST", "/api/wifi", dict(body, psk="bad"), hdr)
     assert st == 400
-    db.upsert_adapter("wlan0", state="active")
-    st, _ = _req(server, "POST", "/api/adapters/wlan0/rotate", {}, hdr)
-    assert st == 200 and db.take_rotation_requests() == ["wlan0"]
-    st, _ = _req(server, "POST", "/api/adapters/nope0/rotate", {}, hdr)
-    assert st == 404
+    st, data = _req(server, "POST", "/api/actions", {"action": "rotate", "target": "wlan0"}, hdr)
+    assert st == 200
+    st, _ = _req(server, "POST", "/api/actions", {"action": "rm -rf", "target": "wlan0"}, hdr)
+    assert st == 400
+    st, _ = _req(server, "POST", "/api/actions", {"action": "diagnose", "target": "wlan0; reboot"}, hdr)
+    assert st == 400
+    st, _ = _req(server, "POST", "/api/actions", {"action": "diagnose", "target": "all"})
+    assert st == 403  # CSRF header required
+    st, data = _req(server, "GET", "/api/actions")
+    assert [a["action"] for a in json.loads(data)] == ["rotate"]
+    st, data = _req(server, "GET", "/api/live")
+    assert st == 200 and "counters" in json.loads(data)
+
+
+def test_actions_queue_dedup_and_claim(db):
+    a = db.queue_action("diagnose", "all")
+    assert db.queue_action("diagnose", "all") == a  # no duplicates while pending
+    db.queue_action("reconnect", "wlan0")
+    claimed = db.take_actions(exclude=("diagnose",))
+    assert [c["action"] for c in claimed] == ["reconnect"]
+    db.finish_action(claimed[0]["id"], True, {"x": 1})
+    rows = {r["action"]: r for r in db.recent_actions()}
+    assert rows["reconnect"]["status"] == "done" and rows["diagnose"]["status"] == "queued"
+    db.reset_running_actions()
+    assert all(r["status"] in ("done", "failed") for r in db.recent_actions())
+
+
+def test_live_payload_reads_counters(tmp_path, db):
+    from multiwan.web_ui import live_payload
+    for i, (rx, tx) in {"wlan0": (100, 200), "eth0": (5, 6)}.items():
+        d = tmp_path / "net" / i / "statistics"
+        d.mkdir(parents=True)
+        (d / "rx_bytes").write_text(f"{rx}\n")
+        (d / "tx_bytes").write_text(f"{tx}\n")
+    proc = tmp_path / "proc"
+    (proc / "net").mkdir(parents=True)
+    (proc / "net" / "arp").write_text("IP address HW type Flags HW address Mask Device\n"
+                                      "10.0.0.5 0x1 0x2 aa:bb:cc:dd:ee:ff * eth0\n"
+                                      "10.0.0.6 0x1 0x0 00:00:00:00:00:00 * eth0\n")
+    db.upsert_adapter("wlan0", state="active", present=1)
+    p = live_payload(db, "eth0", str(tmp_path / "net"), str(proc))
+    assert p["counters"]["wlan0"] == {"rx": 100, "tx": 200} and p["counters"]["eth0"]["tx"] == 6
+    assert p["lan_clients"] == [{"ip": "10.0.0.5", "mac": "aa:bb:cc:dd:ee:ff"}]
+
+
+def test_index_page_is_served(db, server):
+    st, html = _req(server, "GET", "/")
+    assert st == 200 and b'data-tab="diagnostics"' in html
 
 
 def test_dnsmasq_conf_scoped_to_lan():

@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MultiWAN Router</title>
+<style>
+:root{
+  --bg:#f4f6f9;--card:#ffffff;--fg:#1b2130;--mut:#667085;--line:#e4e7ec;--soft:#f0f2f6;
+  --acc:#2f62d8;--acc-fg:#fff;--ok:#16834a;--warn:#b26b00;--fail:#c4321d;--info:#5d6b82;
+  --rx:#2f62d8;--tx:#0e9f8e;--radius:10px;--shadow:0 1px 2px rgba(16,24,40,.06);
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#0f1218;--card:#181c24;--fg:#e7eaf0;--mut:#98a2b3;--line:#2a303c;--soft:#20252f;
+  --acc:#7aa2ff;--acc-fg:#0f1218;--ok:#4cc38a;--warn:#f0b450;--fail:#ff7a66;--info:#a3aec2;--rx:#7aa2ff;--tx:#3dd6c3}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}
+.mut{color:var(--mut)}
+button{font:inherit;cursor:pointer;border-radius:7px;padding:6px 12px;border:1px solid var(--line);background:var(--card);color:var(--fg)}
+button:hover{border-color:var(--acc)}
+button.primary{background:var(--acc);border-color:var(--acc);color:var(--acc-fg)}
+button:disabled{opacity:.55;cursor:default}
+input,select{font:inherit;padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:var(--card);color:var(--fg);min-width:0}
+/* header */
+header{background:var(--card);border-bottom:1px solid var(--line)}
+.wrap{max-width:1320px;margin:0 auto;padding:0 20px}
+.top{display:flex;align-items:center;gap:12px;padding:14px 0 10px;flex-wrap:wrap}
+.top h1{font-size:18px;margin:0}
+.top .spacer{flex:1}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;padding:6px 0 14px}
+.tile{background:var(--soft);border-radius:var(--radius);padding:9px 12px}
+.tile .k{font-size:12px;color:var(--mut)}
+.tile .v{font-size:19px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+nav.tabs{display:flex;gap:2px;overflow-x:auto}
+nav.tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;padding:10px 14px;color:var(--mut);white-space:nowrap}
+nav.tabs button[aria-selected="true"]{color:var(--fg);border-bottom-color:var(--acc);font-weight:600}
+.badge{display:inline-block;min-width:18px;padding:0 6px;margin-left:6px;border-radius:9px;font-size:11.5px;line-height:18px;text-align:center;background:var(--soft);color:var(--mut)}
+.badge.warn{background:var(--warn);color:#fff}.badge.fail{background:var(--fail);color:#fff}
+main.wrap{padding-top:18px;padding-bottom:40px}
+section[hidden]{display:none}
+h2{font-size:15px;margin:0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow)}
+.pad{padding:16px}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.between{justify-content:space-between}
+.pill{display:inline-flex;align-items:center;gap:5px;font-size:12px;padding:1px 9px;border-radius:999px;border:1px solid currentColor;white-space:nowrap;line-height:19px}
+.pill::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.s-ok{color:var(--ok)}.s-warn{color:var(--warn)}.s-fail{color:var(--fail)}.s-info,.s-skip{color:var(--info)}
+/* adapter cards */
+.grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fill,minmax(340px,1fr))}
+.ad{display:flex;flex-direction:column}
+.ad-h{padding:14px 16px 10px;display:flex;gap:10px;align-items:flex-start;justify-content:space-between}
+.ad-h .name{font-weight:600;font-size:15px}
+.ad-h .sub{font-size:12px;color:var(--mut)}
+.live{padding:4px 16px 12px;border-bottom:1px solid var(--line)}
+.meter{display:grid;grid-template-columns:22px 1fr 92px;align-items:center;gap:8px;margin:5px 0;font-variant-numeric:tabular-nums}
+.meter .lbl{font-weight:600}
+.bar{height:10px;border-radius:5px;background:var(--soft);overflow:hidden}
+.bar i{display:block;height:100%;width:0;border-radius:5px;transition:width .6s ease}
+.bar.rx i{background:var(--rx)}.bar.tx i{background:var(--tx)}
+.meter .val{text-align:right;font-size:13px}
+svg.spark{display:block;width:100%;height:46px;margin-top:6px}
+.kv{display:grid;grid-template-columns:112px minmax(0,1fr);gap:5px 10px;padding:12px 16px;font-size:13px}
+.kv>span:nth-child(odd){color:var(--mut)}
+.kv>span{overflow-wrap:anywhere}
+.mini{height:6px;border-radius:3px;background:var(--soft);overflow:hidden;margin-top:4px;max-width:180px}
+.mini i{display:block;height:100%;background:var(--acc)}
+.acts{margin-top:auto;padding:10px 16px 14px;display:flex;gap:8px;flex-wrap:wrap;border-top:1px solid var(--line)}
+.err{color:var(--fail)}
+.empty{padding:28px;text-align:center;color:var(--mut)}
+/* tables */
+.tbl{width:100%;border-collapse:collapse;table-layout:fixed}
+.tbl th,.tbl td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}
+.tbl th{font-weight:500;color:var(--mut);font-size:12.5px;background:var(--card);position:sticky;top:0}
+.tbl tr:last-child td{border-bottom:0}
+.grp td{background:var(--soft);font-weight:600;font-size:12.5px}
+.scroll{max-height:62vh;overflow:auto}
+/* diagnostics */
+.steps{list-style:none;margin:0;padding:0}
+.steps li{display:grid;grid-template-columns:22px minmax(140px,220px) 1fr 64px;gap:10px;padding:8px 16px;border-top:1px solid var(--line);align-items:start}
+.steps .ic{font-weight:700;text-align:center}
+.steps .hint{grid-column:3/5;font-size:12.5px;color:var(--mut)}
+.steps .ms{text-align:right;color:var(--mut);font-variant-numeric:tabular-nums}
+details.rep{border-top:1px solid var(--line)}
+details.rep summary{cursor:pointer;padding:10px 16px;display:flex;gap:10px;align-items:center;list-style:none}
+details.rep summary::-webkit-details-marker{display:none}
+/* forms */
+.form{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:14px 18px}
+.form label{display:grid;gap:5px;font-size:12.5px;color:var(--mut)}
+.form .full{grid-column:1/-1}
+.form label.check{display:flex;align-items:center;gap:8px;align-self:end;min-height:38px;color:var(--fg);font-size:14px}
+.help{font-size:12px;color:var(--mut)}
+.toast{position:fixed;right:18px;bottom:18px;max-width:420px;padding:10px 14px;border-radius:8px;background:var(--fg);color:var(--bg);box-shadow:0 6px 24px rgba(0,0,0,.2);opacity:0;transform:translateY(8px);transition:.25s;pointer-events:none;z-index:9}
+.toast.show{opacity:1;transform:none}
+.toast.bad{background:var(--fail);color:#fff}
+.stack{display:grid;gap:16px}
+@media (max-width:640px){.wrap{padding:0 12px}.grid{grid-template-columns:1fr}.steps li{grid-template-columns:20px 1fr 56px}.steps li .det{grid-column:2/4}.steps .hint{grid-column:2/4}.kv{grid-template-columns:96px minmax(0,1fr)}}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <div class="top">
+      <h1>MultiWAN Router</h1>
+      <span id="overall" class="pill s-info">loading</span>
+      <span class="spacer"></span>
+      <span class="mut" id="updated"></span>
+    </div>
+    <div class="tiles">
+      <div class="tile"><div class="k">Download (all WAN)</div><div class="v" id="t-rx">—</div></div>
+      <div class="tile"><div class="k">Upload (all WAN)</div><div class="v" id="t-tx">—</div></div>
+      <div class="tile"><div class="k">Active WAN adapters</div><div class="v" id="t-wan">—</div></div>
+      <div class="tile"><div class="k">Tracked connections</div><div class="v" id="t-ct">—</div></div>
+      <div class="tile"><div class="k">LAN devices</div><div class="v" id="t-lan">—</div></div>
+      <div class="tile"><div class="k">Health</div><div class="v" id="t-health">—</div></div>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button role="tab" data-tab="overview" aria-selected="true">Overview</button>
+      <button role="tab" data-tab="diagnostics">Diagnostics</button>
+      <button role="tab" data-tab="health">Health<span class="badge" id="b-health">0</span></button>
+      <button role="tab" data-tab="logs">Logs<span class="badge" id="b-logs">0</span></button>
+      <button role="tab" data-tab="settings">Settings</button>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <section id="tab-overview" class="stack">
+    <div class="grid" id="adapters"></div>
+    <div class="card">
+      <div class="pad row between"><h2>LAN (Ethernet)</h2><span class="mut mono" id="lan-name"></span></div>
+      <div class="live" style="border-bottom:0">
+        <div class="meter"><span class="lbl" style="color:var(--rx)">↓</span><div class="bar rx"><i id="lan-rxb"></i></div><span class="val" id="lan-rx">—</span></div>
+        <div class="meter"><span class="lbl" style="color:var(--tx)">↑</span><div class="bar tx"><i id="lan-txb"></i></div><span class="val" id="lan-tx">—</span></div>
+      </div>
+      <table class="tbl"><colgroup><col style="width:40%"><col></colgroup>
+        <thead><tr><th>Device IP</th><th>MAC address</th></tr></thead><tbody id="lan-clients"></tbody></table>
+    </div>
+  </section>
+
+  <section id="tab-diagnostics" class="stack" hidden>
+    <div class="card pad">
+      <div class="row between">
+        <div><h2>Diagnostics &amp; repair</h2>
+          <div class="help">Tests each adapter step by step (Wi-Fi link → address → routes → gateway → internet → DNS → MTU) and the router itself. Nothing is changed by a test.</div></div>
+        <div class="row">
+          <button class="primary" data-act="diagnose" data-target="all">Run full diagnostics</button>
+          <button data-act="reapply" data-target="" data-confirm="Re-apply all network rules now? Running connections are kept.">Re-apply network rules</button>
+        </div>
+      </div>
+      <div class="help" style="margin-top:8px">Self-repair also runs automatically every minute: missing firewall tables, routes, rules or forwarding are restored and logged.</div>
+    </div>
+    <div class="card" id="diag-report"><div class="empty">No diagnostics yet. Click “Run full diagnostics”.</div></div>
+    <div class="card">
+      <div class="pad"><h2>Recent actions</h2></div>
+      <table class="tbl"><colgroup><col style="width:170px"><col style="width:120px"><col style="width:120px"><col style="width:90px"><col></colgroup>
+        <thead><tr><th>Time</th><th>Action</th><th>Target</th><th>Status</th><th>Result</th></tr></thead>
+        <tbody id="actions"></tbody></table>
+    </div>
+  </section>
+
+  <section id="tab-health" class="stack" hidden>
+    <div class="card">
+      <div class="pad row between"><h2>Router build health</h2>
+        <label class="row mut"><input type="checkbox" id="issues-only"> Show only problems</label></div>
+      <table class="tbl"><colgroup><col style="width:32%"><col style="width:90px"><col></colgroup>
+        <thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead><tbody id="checks"></tbody></table>
+    </div>
+  </section>
+
+  <section id="tab-logs" class="stack" hidden>
+    <div class="card">
+      <div class="pad row">
+        <h2 style="margin-right:auto">Logs</h2>
+        <select id="f-level"><option value="">All levels</option><option>error</option><option>warning</option><option>info</option></select>
+        <select id="f-comp"><option value="">All components</option></select>
+        <input id="f-text" type="search" placeholder="Search…">
+        <label class="row mut"><input type="checkbox" id="f-pause"> Pause</label>
+      </div>
+      <div class="scroll">
+        <table class="tbl"><colgroup><col style="width:170px"><col style="width:96px"><col style="width:96px"><col></colgroup>
+          <thead><tr><th>Time</th><th>Level</th><th>Component</th><th>Message</th></tr></thead><tbody id="logs"></tbody></table>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-settings" class="stack" hidden>
+    <form class="card pad" id="wifi">
+      <h2 style="margin-bottom:4px">Upstream Wi-Fi</h2>
+      <div class="help" style="margin-bottom:14px">All Wi-Fi adapters join this network as separate clients. Saving reconnects every adapter (a few seconds without internet).</div>
+      <div class="form">
+        <label>Network name (SSID)<input name="ssid" maxlength="32" required></label>
+        <label><span>Password <span id="pskhint" class="help"></span></span>
+          <span class="row" style="flex-wrap:nowrap"><input name="psk" type="password" autocomplete="new-password" placeholder="leave blank to keep" style="flex:1">
+          <button type="button" id="showpsk">Show</button></span></label>
+        <label>Band<select name="band"><option value="5ghz">5 GHz only</option><option value="2.4ghz">2.4 GHz only</option><option value="any">Any band</option></select></label>
+        <label class="check"><input type="checkbox" name="open_network"> Open network (no password)</label>
+      </div>
+      <h2 style="margin:22px 0 4px">MAC address rotation</h2>
+      <div class="help" style="margin-bottom:14px">Each adapter gets a new random MAC on this schedule, one adapter at a time, after its connections finish.</div>
+      <div class="form">
+        <label>Rotate every (hours, 0 = off)<input name="rotation_hours" type="number" min="0" step="0.5"></label>
+        <label>Gap between adapters (minutes)<input name="stagger_min" type="number" min="0" step="1"></label>
+      </div>
+      <div class="row" style="margin-top:20px"><button class="primary" type="submit">Save &amp; reconnect adapters</button><span class="help" id="saved"></span></div>
+    </form>
+  </section>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const store = {get(k, d){try{const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v)}catch{return d}},
+               set(k, v){try{localStorage.setItem(k, JSON.stringify(v))}catch{}}};
+const fmtBytes = n => {n = +n || 0; const u = ["B","KB","MB","GB","TB"]; let i = 0; while (n >= 1024 && i < 4) {n /= 1024; i++} return n.toFixed(i ? 1 : 0) + " " + u[i]};
+const fmtRate = bps => {const b = bps * 8; if (b >= 1e9) return (b/1e9).toFixed(2) + " Gbit/s"; if (b >= 1e6) return (b/1e6).toFixed(b >= 1e8 ? 0 : 1) + " Mbit/s"; if (b >= 1e3) return (b/1e3).toFixed(0) + " kbit/s"; return b.toFixed(0) + " bit/s"};
+const ago = t => {if (!t) return "—"; const d = Math.round(t - Date.now()/1000), a = Math.abs(d);
+  const s = a < 90 ? a + "s" : a < 5400 ? Math.round(a/60) + " min" : (a/3600).toFixed(1) + " h"; return d >= 0 ? "in " + s : s + " ago"};
+const ts = t => t ? new Date(t*1000).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit",second:"2-digit"}) : "—";
+const stateCls = st => /^active/.test(st) ? "s-ok" : /error|removed/.test(st) ? "s-fail" : /degraded|rotat|drain/.test(st) ? "s-warn" : "s-info";
+const sigQuality = d => d == null ? ["—", 0] : d >= -55 ? ["excellent", 100] : d >= -65 ? ["good", 75] : d >= -72 ? ["fair", 50] : d >= -80 ? ["weak", 25] : ["very weak", 10];
+
+let status = null, live = {prev: null, rates: {}, hist: {}, peak: store.get("peak", {})};
+let actions = [], logFilter = {level:"", comp:"", text:""};
+
+function toast(msg, bad){const t = $("#toast"); t.textContent = msg; t.className = "toast show" + (bad ? " bad" : ""); clearTimeout(toast.h); toast.h = setTimeout(() => t.className = "toast", 3800)}
+async function post(path, body){
+  const r = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json","X-Requested-With":"multiwan"}, body:JSON.stringify(body||{})});
+  const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || ("HTTP " + r.status)); return j;
+}
+
+/* ---------- tabs ---------- */
+function showTab(name){
+  document.querySelectorAll("nav.tabs button").forEach(b => b.setAttribute("aria-selected", b.dataset.tab === name));
+  document.querySelectorAll("main > section").forEach(s => s.hidden = s.id !== "tab-" + name);
+  store.set("tab", name); if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
+  if (name === "diagnostics") refreshActions();
+}
+document.querySelector("nav.tabs").addEventListener("click", e => {const b = e.target.closest("button[data-tab]"); if (b) showTab(b.dataset.tab)});
+
+/* ---------- actions (buttons anywhere with data-act) ---------- */
+document.addEventListener("click", async e => {
+  const b = e.target.closest("button[data-act]"); if (!b) return;
+  if (b.dataset.confirm && !confirm(b.dataset.confirm)) return;
+  b.disabled = true;
+  try {
+    await post("/api/actions", {action: b.dataset.act, target: b.dataset.target || ""});
+    const what = {diagnose:"Diagnostics started", reconnect:"Reconnect queued", rotate:"MAC rotation queued", reapply:"Re-applying network rules"}[b.dataset.act];
+    toast(what + (b.dataset.target && b.dataset.target !== "all" ? " for " + b.dataset.target : ""));
+    if (b.dataset.act === "diagnose") showTab("diagnostics");
+    refreshActions();
+  } catch (err) { toast("Error: " + err.message, true) }
+  setTimeout(() => b.disabled = false, 1500);
+});
+
+/* ---------- live traffic (1 s) ---------- */
+function niceMax(bps){const steps = [1,2,5,10,20,50,100,200,500,1000,2000]; const mbit = bps*8/1e6; for (const s of steps) if (mbit <= s) return s*1e6/8; return mbit*1e6/8}
+function spark(hist, scale){
+  const w = 300, h = 46, n = 60; if (!hist || hist.length < 2) return "";
+  const pts = k => hist.map((p, i) => `${(w*(n - hist.length + i)/(n-1)).toFixed(1)},${(h - 2 - (h-4)*Math.min(1, p[k]/scale)).toFixed(1)}`).join(" ");
+  return `<polyline points="${pts("rx")}" fill="none" stroke="var(--rx)" stroke-width="1.6"/><polyline points="${pts("tx")}" fill="none" stroke="var(--tx)" stroke-width="1.6" stroke-dasharray="3 2"/>`;
+}
+async function refreshLive(){
+  let d; try { d = await (await fetch("/api/live")).json() } catch { return }
+  const p = live.prev; live.prev = d;
+  if (p) {
+    const dt = Math.max(0.2, d.t - p.t);
+    for (const [i, c] of Object.entries(d.counters)) {
+      const o = p.counters[i]; if (!o) continue;
+      const r = {rx: Math.max(0, (c.rx - o.rx)/dt), tx: Math.max(0, (c.tx - o.tx)/dt)};
+      live.rates[i] = r; (live.hist[i] = live.hist[i] || []).push(r); if (live.hist[i].length > 60) live.hist[i].shift();
+      live.peak[i] = Math.max(live.peak[i] || 0, r.rx, r.tx);
+    }
+    store.set("peak", live.peak);
+  }
+  $("#t-ct").textContent = d.conntrack_max ? `${d.conntrack}` : "—";
+  $("#t-lan").textContent = d.lan_clients.length;
+  $("#lan-clients").innerHTML = d.lan_clients.length ? d.lan_clients.map(c => `<tr><td class="mono">${esc(c.ip)}</td><td class="mono">${esc(c.mac)}</td></tr>`).join("")
+    : `<tr><td colspan="2" class="mut">No devices seen on the Ethernet port.</td></tr>`;
+  paintLive();
+}
+function paintLive(){
+  if (!status) return;
+  let rx = 0, tx = 0;
+  for (const a of status.adapters.filter(a => a.present)) {
+    const r = live.rates[a.iface] || {rx:0, tx:0}; rx += r.rx; tx += r.tx;
+    const scale = niceMax(Math.max(live.peak[a.iface] || 0, 125000));
+    const card = document.getElementById("ad-" + a.iface); if (!card) continue;
+    card.querySelector(".rxb").style.width = (100*Math.min(1, r.rx/scale)).toFixed(1) + "%";
+    card.querySelector(".txb").style.width = (100*Math.min(1, r.tx/scale)).toFixed(1) + "%";
+    card.querySelector(".rxv").textContent = fmtRate(r.rx);
+    card.querySelector(".txv").textContent = fmtRate(r.tx);
+    card.querySelector(".scale").textContent = "scale " + fmtRate(scale) + (a.link_mbps ? ` · link ${a.link_mbps} Mbit/s` : "");
+    card.querySelector("svg.spark").innerHTML = spark(live.hist[a.iface], scale);
+  }
+  $("#t-rx").textContent = fmtRate(rx); $("#t-tx").textContent = fmtRate(tx);
+  const lan = status.lan_iface, lr = live.rates[lan] || {rx:0, tx:0}, ls = niceMax(Math.max(live.peak[lan] || 0, 125000));
+  // LAN rx = traffic from LAN devices (upload), LAN tx = traffic to them (download)
+  $("#lan-rxb").style.width = (100*Math.min(1, lr.tx/ls)) + "%"; $("#lan-txb").style.width = (100*Math.min(1, lr.rx/ls)) + "%";
+  $("#lan-rx").textContent = fmtRate(lr.tx); $("#lan-tx").textContent = fmtRate(lr.rx);
+}
+
+/* ---------- status (3 s) ---------- */
+function adapterCard(a, totalConns){
+  const [q, qp] = sigQuality(a.signal_dbm), share = totalConns ? Math.round(100*a.active_conns/totalConns) : 0;
+  const busy = /rotat|drain/.test(a.state);
+  return `<div class="card ad" id="ad-${esc(a.iface)}">
+    <div class="ad-h"><div><div class="name mono">${esc(a.iface)}</div><div class="sub">${esc(a.driver)}${a.phy ? " · " + esc(a.phy) : ""} · slot ${a.slot ?? "—"}</div></div>
+      <span class="pill ${stateCls(a.state)}">${esc(a.state)}</span></div>
+    <div class="live">
+      <div class="meter" title="Download"><span class="lbl" style="color:var(--rx)">↓</span><div class="bar rx"><i class="rxb"></i></div><span class="val rxv">—</span></div>
+      <div class="meter" title="Upload"><span class="lbl" style="color:var(--tx)">↑</span><div class="bar tx"><i class="txb"></i></div><span class="val txv">—</span></div>
+      <svg class="spark" viewBox="0 0 300 46" preserveAspectRatio="none" aria-label="last 60 seconds"></svg>
+      <div class="help scale" style="margin-top:4px"></div>
+    </div>
+    <div class="kv">
+      <span>IPv4 → gateway</span><span class="mono">${esc(a.ipv4 || "—")} → ${esc(a.gateway || "—")}</span>
+      <span>MAC</span><span class="mono">${esc(a.mac)}${a.mac && a.perm_mac && a.mac !== a.perm_mac ? ' <span class="mut">(random)</span>' : ""}</span>
+      <span>Channel</span><span>${a.channel ?? "—"}${a.freq_mhz ? ` · ${a.freq_mhz} MHz` : ""}${a.link_mbps ? ` · ${a.link_mbps} Mbit/s link` : ""}</span>
+      <span>Signal</span><span>${a.signal_dbm != null ? a.signal_dbm + " dBm · " + q : "—"}<div class="mini"><i style="width:${qp}%;background:${qp >= 50 ? "var(--ok)" : qp >= 25 ? "var(--warn)" : "var(--fail)"}"></i></div></span>
+      <span>Connections</span><span>${a.active_conns} · ${share}% of connections<div class="mini"><i style="width:${share}%"></i></div></span>
+      <span>Total traffic</span><span>↓ ${fmtBytes(a.rx_bytes)} · ↑ ${fmtBytes(a.tx_bytes)}</span>
+      <span>Table / mark</span><span class="mono">${a.route_table ?? "—"} / ${a.mark ?? "—"}</span>
+      <span>MAC rotation</span><span>last ${ago(a.last_rot_at)} · next ${ago(a.next_rot_at)}</span>
+      ${a.error_count || a.last_error ? `<span>Last error</span><span class="err">${a.error_count}× · ${esc(a.last_error)}</span>` : ""}
+    </div>
+    <div class="acts">
+      <button data-act="diagnose" data-target="${esc(a.iface)}">Diagnose</button>
+      <button data-act="reconnect" data-target="${esc(a.iface)}" data-confirm="Reconnect ${esc(a.iface)}? Its connections drop; others keep working.">Reconnect</button>
+      <button data-act="rotate" data-target="${esc(a.iface)}" ${busy ? "disabled" : ""} data-confirm="Give ${esc(a.iface)} a new random MAC now? It drains its connections first.">Rotate MAC</button>
+    </div></div>`;
+}
+const checkGroup = k => k.startsWith("pkg") ? "Packages" : k.startsWith("sysctl") ? "Kernel settings" : k.startsWith("conflict") ? "Conflicts" : "Router";
+function renderChecks(){
+  const only = $("#issues-only").checked, rank = {fail:0, warn:1, info:2, ok:3};
+  const rows = status.build_checks.filter(c => !only || c.status === "fail" || c.status === "warn");
+  const groups = {}; rows.forEach(c => (groups[checkGroup(c.check_key)] = groups[checkGroup(c.check_key)] || []).push(c));
+  const order = ["Router", "Conflicts", "Kernel settings", "Packages"];
+  $("#checks").innerHTML = rows.length ? order.filter(g => groups[g]).map(g =>
+    `<tr class="grp"><td colspan="3">${g}</td></tr>` + groups[g].sort((a, b) => rank[a.status] - rank[b.status] || a.check_key.localeCompare(b.check_key)).map(c =>
+      `<tr><td class="mono">${esc(c.check_key.replace(/^(pkg|sysctl|conflict):/, ""))}</td><td><span class="pill s-${esc(c.status)}">${esc(c.status)}</span></td><td>${esc(c.detail)}<div class="help">checked ${ago(c.checked_at)}</div></td></tr>`).join("")).join("")
+    : `<tr><td colspan="3" class="empty">No problems found.</td></tr>`;
+}
+function renderLogs(){
+  if ($("#f-pause").checked) return;
+  const comps = [...new Set(status.logs.map(l => l.component))].sort(), sel = $("#f-comp");
+  if (sel.options.length - 1 !== comps.length) { const v = sel.value; sel.innerHTML = '<option value="">All components</option>' + comps.map(c => `<option>${esc(c)}</option>`).join(""); sel.value = v }
+  const t = logFilter.text.toLowerCase();
+  const rows = status.logs.filter(l => (!logFilter.level || l.level === logFilter.level) && (!logFilter.comp || l.component === logFilter.comp) && (!t || l.message.toLowerCase().includes(t)));
+  $("#logs").innerHTML = rows.map(l => `<tr><td class="mono mut">${ts(l.created_at)}</td><td><span class="pill ${l.level === "error" ? "s-fail" : l.level === "warning" ? "s-warn" : "s-info"}">${esc(l.level)}</span></td><td class="mut">${esc(l.component)}</td><td>${esc(l.message)}</td></tr>`).join("")
+    || `<tr><td colspan="4" class="empty">No log entries match.</td></tr>`;
+}
+let formLoaded = false;
+function render(){
+  const ads = status.adapters.filter(a => a.present), active = ads.filter(a => a.state === "active").length;
+  const totalConns = ads.reduce((s, a) => s + (a.active_conns || 0), 0);
+  // rebuild cards only when the set/state changes, so live bars keep animating
+  const sig = JSON.stringify(ads.map(a => [a.iface, a.state, a.ipv4, a.mac, a.signal_dbm, a.active_conns, a.error_count, a.last_error, a.channel, a.link_mbps, a.next_rot_at, a.rx_bytes >> 20]));
+  if (sig !== render.sig) { render.sig = sig;
+    $("#adapters").innerHTML = ads.length ? ads.map(a => adapterCard(a, totalConns)).join("")
+      : '<div class="card empty">No Wi-Fi adapters detected. Plug one in — it is picked up automatically.</div>';
+  }
+  const fails = status.build_checks.filter(c => c.status === "fail").length, warns = status.build_checks.filter(c => c.status === "warn").length;
+  const hb = $("#b-health"); hb.textContent = fails + warns; hb.className = "badge" + (fails ? " fail" : warns ? " warn" : "");
+  const hourAgo = Date.now()/1000 - 3600, errs = status.logs.filter(l => l.level === "error" && l.created_at > hourAgo).length;
+  const lb = $("#b-logs"); lb.textContent = errs; lb.className = "badge" + (errs ? " fail" : ""); lb.title = "errors in the last hour";
+  $("#t-wan").textContent = `${active} / ${ads.length}`;
+  $("#t-health").innerHTML = fails ? `<span class="s-fail">${fails} failing</span>` : warns ? `<span class="s-warn">${warns} warning${warns > 1 ? "s" : ""}</span>` : '<span class="s-ok">all good</span>';
+  const ov = $("#overall"), down = active === 0;
+  ov.className = "pill " + (down || fails ? "s-fail" : warns || active < ads.length ? "s-warn" : "s-ok");
+  ov.textContent = down ? "offline: no active WAN" : fails ? "needs attention" : active < ads.length ? "partly online" : "online";
+  $("#lan-name").textContent = status.lan_iface || "";
+  $("#updated").textContent = "updated " + new Date().toLocaleTimeString();
+  renderChecks(); renderLogs(); paintLive();
+  const w = status.wifi_config; $("#pskhint").textContent = w.psk_set ? "(saved)" : "(not set)";
+  if (!formLoaded) { const f = $("#wifi"); f.ssid.value = w.ssid; f.band.value = w.band;
+    f.rotation_hours.value = (w.rotation_interval_sec || 0)/3600; f.stagger_min.value = Math.round((w.stagger_sec || 0)/60);
+    f.open_network.checked = !w.psk_set && !!w.ssid; formLoaded = true }
+}
+async function refreshStatus(){
+  try { status = await (await fetch("/api/status")).json(); render() }
+  catch (e) { const ov = $("#overall"); ov.className = "pill s-fail"; ov.textContent = "router unreachable" }
+}
+
+/* ---------- diagnostics report & actions (2 s while relevant) ---------- */
+function renderReport(rep, when){
+  const icon = s => ({ok:"✓", warn:"!", fail:"✕", skip:"–"}[s] || "·");
+  const stepRows = steps => `<ul class="steps">${steps.map(s => `<li><span class="ic s-${esc(s.status)}">${icon(s.status)}</span><span>${esc(s.name)}</span><span class="det">${esc(s.detail)}</span><span class="ms">${s.ms ? s.ms + " ms" : ""}</span>${s.hint ? `<span class="hint">${esc(s.hint)}</span>` : ""}</li>`).join("")}</ul>`;
+  const parts = [];
+  if (rep.system) parts.push(`<details class="rep" open><summary><span class="pill s-${esc(rep.system.some(s => s.status === "fail") ? "fail" : rep.system.some(s => s.status === "warn") ? "warn" : "ok")}">router</span><b>Router &amp; LAN</b></summary>${stepRows(rep.system)}</details>`);
+  for (const a of rep.adapters || []) parts.push(`<details class="rep" open><summary><span class="pill s-${esc(a.status)}">${esc(a.status)}</span><b class="mono">${esc(a.iface)}</b></summary>${stepRows(a.steps)}</details>`);
+  $("#diag-report").innerHTML = `<div class="pad row between"><h2>Latest result</h2><span class="mut">${ts(when)}</span></div>` + (parts.join("") || '<div class="empty">No adapters to test.</div>');
+}
+async function refreshActions(){
+  try { actions = await (await fetch("/api/actions")).json() } catch { return }
+  const names = {diagnose:"Diagnostics", reconnect:"Reconnect", rotate:"Rotate MAC", reapply:"Re-apply rules"};
+  $("#actions").innerHTML = actions.length ? actions.slice(0, 15).map(a => {
+    const res = typeof a.result === "object" ? `overall: ${a.result.status}` : a.result;
+    const cls = a.status === "failed" ? "s-fail" : a.status === "done" ? "s-ok" : "s-warn";
+    return `<tr><td class="mono mut">${ts(a.created_at)}</td><td>${esc(names[a.action] || a.action)}</td><td class="mono">${esc(a.target || "router")}</td><td><span class="pill ${cls}">${esc(a.status)}</span></td><td>${esc(res)}</td></tr>`}).join("")
+    : '<tr><td colspan="5" class="empty">Nothing yet.</td></tr>';
+  const lastDiag = actions.find(a => a.action === "diagnose" && typeof a.result === "object");
+  const running = actions.find(a => a.action === "diagnose" && (a.status === "queued" || a.status === "running"));
+  if (running) $("#diag-report").innerHTML = `<div class="empty">Running diagnostics for ${esc(running.target || "all")}… (about 5–15 seconds)</div>`;
+  else if (lastDiag && lastDiag.id !== refreshActions.shown) { refreshActions.shown = lastDiag.id; renderReport(lastDiag.result, lastDiag.finished_at) }
+}
+
+/* ---------- settings ---------- */
+$("#showpsk").addEventListener("click", () => {const i = $("#wifi").psk; i.type = i.type === "password" ? "text" : "password"; $("#showpsk").textContent = i.type === "password" ? "Show" : "Hide"});
+$("#wifi").addEventListener("submit", async e => {
+  e.preventDefault(); const f = e.target;
+  if (!confirm("Save and reconnect all Wi-Fi adapters now?")) return;
+  try {
+    await post("/api/wifi", {ssid: f.ssid.value, psk: f.psk.value, band: f.band.value, open_network: f.open_network.checked,
+      rotation_interval_sec: Math.round(+f.rotation_hours.value * 3600), stagger_sec: Math.round(+f.stagger_min.value * 60)});
+    f.psk.value = ""; $("#saved").textContent = "Saved " + new Date().toLocaleTimeString(); toast("Saved. Adapters are reconnecting."); refreshStatus();
+  } catch (err) { toast("Error: " + err.message, true) }
+});
+$("#issues-only").addEventListener("change", () => status && renderChecks());
+$("#f-level").addEventListener("change", e => {logFilter.level = e.target.value; status && renderLogs()});
+$("#f-comp").addEventListener("change", e => {logFilter.comp = e.target.value; status && renderLogs()});
+$("#f-text").addEventListener("input", e => {logFilter.text = e.target.value; status && renderLogs()});
+
+const TABS = ["overview", "diagnostics", "health", "logs", "settings"];
+const first = (location.hash || "").slice(1) || store.get("tab", "overview");
+showTab(TABS.includes(first) ? first : "overview");
+refreshStatus(); refreshLive(); setTimeout(refreshLive, 400); refreshActions();
+setInterval(refreshStatus, 3000);
+setInterval(refreshLive, 1000);
+setInterval(() => { if (!$("#tab-diagnostics").hidden || actions.some(a => a.status === "queued" || a.status === "running")) refreshActions() }, 2000);
+</script>
+</body>
+</html>
