@@ -174,14 +174,28 @@ def build_dnsmasq_conf(cfg: Config, servers_file: str, leases_file: str,
 _SS_USER_RE = re.compile(r'\("([^"]+)",pid=(\d+)')
 
 
-def port_owners(runner: Runner, port: int, udp: bool = True) -> List[str]:
-    """Describe the processes listening on a local port, e.g. 'named (pid 812, named.service) on 0.0.0.0:53'."""
+def _local_host(local: str) -> str:
+    host = local.rsplit(":", 1)[0]
+    return host.split("%", 1)[0].strip("[]")
+
+
+def port_owners(runner: Runner, port: int, udp: bool = True, addresses: Optional[List[str]] = None,
+                exclude_pids: Optional[List[int]] = None) -> List[str]:
+    """Describe processes listening on a local port, e.g. 'unbound (pid 945, unbound.service) on
+    192.168.50.254:53'. With ``addresses``, only sockets bound to one of them or to a wildcard
+    count (127.0.0.53 does not block 192.168.50.254)."""
     res = runner.run(["ss", "-H", "-lnp" + ("u" if udp else "t"), f"sport = :{port}"], timeout=5)
+    wild = {"0.0.0.0", "*", ""}
     out = []
     for line in res.out.splitlines():
         toks = line.split()
         local = toks[3] if len(toks) > 3 else "?"
-        for name, pid in _SS_USER_RE.findall(line):
+        if addresses is not None and _local_host(local) not in wild | set(addresses):
+            continue
+        owners = _SS_USER_RE.findall(line) or [("unknown process", "0")]
+        for name, pid in owners:
+            if exclude_pids and int(pid) in exclude_pids:
+                continue
             unit = ""
             for cg in read_file(f"/proc/{pid}/cgroup").splitlines():
                 last = cg.rsplit("/", 1)[-1]
@@ -212,6 +226,10 @@ class LanManager:
         self.next_start = 0.0
         self.started_at = 0.0
         self._restart_now = False
+        self.external = False
+        self.external_detail = ""
+        self._checked_external = False
+        self.dns_on_lan_ip = False
 
     def configure_interface(self) -> bool:
         iface = self.cfg.lan_iface
@@ -240,7 +258,7 @@ class LanManager:
         write_file(self.servers_path, build_servers_file(dns))
         self.current_dns = dns
         if self.running():
-            if self.dhcp_only:
+            if self.dhcp_only and not self.dns_on_lan_ip:
                 self._restart_now = True  # DNS servers are in the DHCP options: regenerate
                 self.proc.terminate()
                 try:
@@ -266,15 +284,34 @@ class LanManager:
                 except OSError:
                     pass
 
+    def _detect_external_lan_services(self) -> bool:
+        """Another DHCP server already serves this LAN port (e.g. an existing router setup):
+        leave LAN DHCP/DNS to it instead of running a second, conflicting DHCP server."""
+        dhcp = port_owners(self.r, 67, udp=True, addresses=[self.cfg.lan_ip])
+        if not dhcp:
+            return False
+        dns = sorted(set(port_owners(self.r, 53, True, [self.cfg.lan_ip]) +
+                         port_owners(self.r, 53, False, [self.cfg.lan_ip])))
+        self.external = True
+        self.problem = ""
+        self.external_detail = (f"LAN DHCP already served by {'; '.join(dhcp)}"
+                                + (f"; DNS by {'; '.join(dns)}" if dns else "; no DNS server on the LAN address")
+                                + ". MultiWAN does not run its own DHCP/DNS on this port.")
+        self.log.warning(self.external_detail)
+        return True
+
     def _diagnose_exit(self) -> None:
         err = read_file(self.err_path)
         code = self.proc.returncode if self.proc else "?"
         if "listening socket" in err and "in use" in err and not self.dhcp_only:
-            owners = sorted(set(port_owners(self.r, 53, udp=True) + port_owners(self.r, 53, udp=False)))
+            lan = [self.cfg.lan_ip]
+            owners = sorted(set(port_owners(self.r, 53, True, lan) + port_owners(self.r, 53, False, lan)))
             who = "; ".join(owners) or "another program"
             self.dhcp_only = True
-            self.problem = (f"DNS port 53 is used by {who}. Running dnsmasq for DHCP only; "
-                            "LAN devices get the upstream DNS servers directly.")
+            self.dns_on_lan_ip = bool(owners)
+            self.problem = (f"DNS port 53 on {self.cfg.lan_ip} is used by {who}. Running dnsmasq for DHCP only; "
+                            + ("LAN devices use that DNS server." if owners
+                               else "LAN devices get the upstream DNS servers directly."))
             self.log.warning(self.problem)
             self.fail_count = 0
             return
@@ -301,13 +338,21 @@ class LanManager:
             self.proc = None
         if time.monotonic() < self.next_start:
             return False
+        if self.external:
+            return True
+        if not self.r.dry_run and not self._checked_external:
+            self._checked_external = True
+            self._kill_orphans()
+            if self._detect_external_lan_services():
+                return True
         if not self.r.which("dnsmasq"):
             return False
         os.makedirs(self.cfg.state_dir, exist_ok=True)
         if not os.path.exists(self.servers_path):
             write_file(self.servers_path, build_servers_file(self.current_dns or self.cfg.fallback_dns))
+        client_dns = [self.cfg.lan_ip] if self.dns_on_lan_ip else self.current_dns
         write_file(self.conf_path, build_dnsmasq_conf(self.cfg, self.servers_path, self.leases_path,
-                                                      self.dhcp_only, self.current_dns))
+                                                      self.dhcp_only, client_dns))
         if self.r.dry_run:
             return True
         test = self.r.run(["dnsmasq", "--test", "-C", self.conf_path])
@@ -329,6 +374,8 @@ class LanManager:
 
     def healthy(self) -> bool:
         """Running for a few seconds = it bound its sockets successfully."""
+        if self.external:
+            return True
         ok = self.running() and time.monotonic() - self.started_at > 3
         if ok and self.fail_count:
             self.fail_count = 0
@@ -339,6 +386,8 @@ class LanManager:
     def status(self) -> str:
         if self.r.dry_run:
             return "dry-run"
+        if self.external:
+            return self.external_detail
         mode = "DHCP only" if self.dhcp_only else "DHCP + DNS"
         state = f"running ({mode})" if self.running() else "not running"
         return f"{state} on {self.cfg.lan_iface}; {self.lease_count()} LAN lease(s)" + \

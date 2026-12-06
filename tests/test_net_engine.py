@@ -24,7 +24,7 @@ def test_balances_new_connections_only_across_active_wans():
 def test_masquerade_per_wan_and_privacy_filter():
     rs = build_ruleset("eth0", "10.50.0.1/24", WANS)
     for w in WANS:
-        assert f'oifname "{w.iface}" masquerade' in rs
+        assert f'oifname "{w.iface}" meta l4proto {{ tcp, udp }} masquerade to :32768-60999 random' in rs
     assert "meta pkttype { broadcast, multicast } drop" in rs
     assert 'iifname "wlan0" ip daddr 192.168.1.255 drop' in rs
     assert "meta l4proto { tcp, udp } accept" in rs

@@ -188,7 +188,9 @@ class Bootstrap:
     def check_conflicts(self) -> None:
         conflicts = []
         if self.r.which("systemctl"):
-            for unit in ("iwd", "connman", "wpa_supplicant"):
+            nm_active = self.r.run(["systemctl", "is-active", "NetworkManager"], timeout=5).out.strip() == "active"
+            # with NetworkManager, wpa_supplicant.service is only its D-Bus backend: not a competitor
+            for unit in ("iwd", "connman") + (() if nm_active else ("wpa_supplicant",)):
                 res = self.r.run(["systemctl", "is-active", unit], timeout=5)
                 if res.out.strip() == "active":
                     conflicts.append(unit)

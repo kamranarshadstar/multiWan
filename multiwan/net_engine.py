@@ -112,6 +112,8 @@ def build_ruleset(lan_iface: str, lan_cidr: str, wans: Iterable[WanSpec]) -> str
     a("  chain nat_post {")
     a("    type nat hook postrouting priority srcnat; policy accept;")
     for w in wans:
+        # Linux ephemeral range + random: client OS port choices are not visible upstream
+        a(f"    oifname {_q(w.iface)} meta l4proto {{ tcp, udp }} masquerade to :32768-60999 random")
         a(f"    oifname {_q(w.iface)} masquerade")
     a("  }")
     a("")

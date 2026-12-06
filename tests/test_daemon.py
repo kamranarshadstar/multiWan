@@ -200,3 +200,18 @@ def test_router_machine_gets_dns_via_resolved(env):
     wifi.ifaces.remove("wlan0")
     run(r, clock, 2)
     assert "wlan0" not in r._host_dns
+
+
+def test_short_rekey_is_not_a_disconnect(env):
+    r, db, clock, wifi, net, *_ = env()
+    run(r, clock, 6)
+    a = r.adapters["wlan0"]
+    wifi.never_associate.add("wlan0")  # reports SCANNING
+    run(r, clock, 12)
+    assert a.state == ACTIVE
+    wifi.never_associate.clear()
+    run(r, clock, 30)
+    assert a.state == ACTIVE
+    wifi.never_associate.add("wlan0")
+    run(r, clock, 30)
+    assert a.state != ACTIVE

@@ -46,6 +46,7 @@ LAN_CHECK_SEC = 5
 LAN_SWITCH_AFTER_SEC = 15
 EXIT_RESTART = 3  # systemd (Restart=on-failure) restarts us to re-detect the LAN port
 LINK_CHECK_SEC = 5
+ASSOC_GRACE_SEC = 20
 METRICS_SEC = 5
 BUILD_CHECK_SEC = 60
 HEALTHCHECK_WINDOW_SEC = 30
@@ -76,6 +77,7 @@ class Adapter:
     next_health: float = 0.0
     next_link_check: float = 0.0
     degraded_since: float = 0.0
+    unassoc_since: float = 0.0
     link: Dict[str, object] = field(default_factory=dict)
     rx_bytes: int = 0
     tx_bytes: int = 0
@@ -394,7 +396,15 @@ class Router:
         if now >= a.next_link_check:
             a.next_link_check = now + LINK_CHECK_SEC
             st = self.wifi.wpa_state(a.iface)
+            if st == "COMPLETED":
+                a.unassoc_since = 0.0
+            elif not a.unassoc_since:
+                a.unassoc_since = now  # rekey/roam passes through ASSOCIATED/4WAY_HANDSHAKE: wait
+                self.log.debug(f"{a.iface}: wpa_state={st}, waiting {ASSOC_GRACE_SEC}s before reconnecting")
+            if st != "COMPLETED" and now - a.unassoc_since < ASSOC_GRACE_SEC:
+                st = "COMPLETED"
             if st != "COMPLETED":
+                a.unassoc_since = 0.0
                 self.log.warning(f"{a.iface}: lost association (wpa_state={st}); reconnecting")
                 self.net.remove_main_default(a.iface, a.slot)
                 self.net.teardown_wan_routes(a.iface, a.slot)

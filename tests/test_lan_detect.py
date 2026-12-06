@@ -168,3 +168,41 @@ def test_port_owners_parses_ss(tmp_path):
     owners = port_owners(IpRunner(out), 53)
     assert any(o.startswith("named (pid 812") and o.endswith("on 0.0.0.0:53") for o in owners)
     assert len(owners) == 2
+
+
+class SsRunner(FakeRunner):
+    def __init__(self, by_port):
+        super().__init__(which={"dnsmasq"})
+        self.by_port = by_port
+
+    def run(self, args, input=None, timeout=30):
+        from multiwan.util import CmdResult
+        self.history.append(list(args))
+        if args[0] == "ss":
+            return CmdResult(0, self.by_port.get(args[-1], ""), "")
+        return CmdResult(0, "", "")
+
+
+LANROUTER_67 = 'UNCONN 0 0 0.0.0.0%enp0s25:67 0.0.0.0:* users:(("dnsmasq",pid=931,fd=4))\n'
+LANROUTER_53 = ('UNCONN 0 0 192.168.50.254:53 0.0.0.0:* users:(("unbound",pid=945,fd=3))\n'
+                'UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=323,fd=13))\n')
+
+
+def test_existing_lan_router_is_left_alone(tmp_path):
+    from multiwan.lan_manager import LanManager
+    cfg = Config(lan_iface="enp0s25", lan_cidr="192.168.50.254/24", run_dir=str(tmp_path / "r"),
+                 state_dir=str(tmp_path / "s"))
+    r = SsRunner({"sport = :67": LANROUTER_67, "sport = :53": LANROUTER_53})
+    lan = LanManager(cfg, r, NullLog())
+    assert lan.ensure_dnsmasq() and lan.external and lan.healthy()
+    assert lan.proc is None  # no second DHCP server started
+    st = lan.status()
+    assert "dnsmasq (pid 931" in st and "unbound (pid 945" in st and "systemd-resolve" not in st
+
+
+def test_port_owner_address_filter():
+    from multiwan.lan_manager import port_owners
+    r = SsRunner({"sport = :53": LANROUTER_53})
+    owners = port_owners(r, 53, addresses=["192.168.50.254"])
+    assert len(owners) == 1 and owners[0].startswith("unbound (pid 945") and owners[0].endswith("on 192.168.50.254:53")
+    assert port_owners(r, 53, addresses=["10.0.0.1"]) == []
