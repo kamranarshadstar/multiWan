@@ -149,3 +149,22 @@ def test_upstream_overlapping_lan_is_reported(tmp_path):
     assert "overlaps LAN" in r.adapters["wlan0"].last_error
     checks = {c["check_key"]: c for c in db.list_build_checks()}
     assert checks["lan_wan_overlap"]["status"] == "fail"
+
+
+def test_dnsmasq_dhcp_only_conf():
+    from multiwan.lan_manager import build_dnsmasq_conf
+    cfg = Config(lan_iface="enp0s25", lan_cidr="192.168.50.254/24")
+    conf = build_dnsmasq_conf(cfg, "/s", "/l", dhcp_only=True, client_dns=["1.1.1.1", "9.9.9.9"])
+    assert "port=0" in conf and "dhcp-option=option:dns-server,1.1.1.1,9.9.9.9" in conf
+    assert "servers-file" not in conf and "dhcp-option=option:router,192.168.50.254" in conf
+    full = build_dnsmasq_conf(cfg, "/s", "/l")
+    assert "port=0" not in full and "dhcp-option=option:dns-server,192.168.50.254" in full
+
+
+def test_port_owners_parses_ss(tmp_path):
+    from multiwan.lan_manager import port_owners
+    out = ('UNCONN 0      0            0.0.0.0:53        0.0.0.0:*    users:(("named",pid=812,fd=7))\n'
+           'UNCONN 0      0          127.0.0.53%lo:53    0.0.0.0:*    users:(("systemd-resolve",pid=600,fd=13))\n')
+    owners = port_owners(IpRunner(out), 53)
+    assert any(o.startswith("named (pid 812") and o.endswith("on 0.0.0.0:53") for o in owners)
+    assert len(owners) == 2

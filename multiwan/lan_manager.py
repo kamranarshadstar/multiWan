@@ -9,6 +9,7 @@ import time
 from typing import List, Optional
 
 import ipaddress
+import re
 
 from .config import DEFAULT_LAN_CIDR, Config, valid_iface
 from .util import Runner, read_file, write_file
@@ -133,29 +134,61 @@ def remember_lan_iface(cfg: Config, name: str) -> None:
         pass
 
 
-def build_dnsmasq_conf(cfg: Config, servers_file: str, leases_file: str) -> str:
+def build_dnsmasq_conf(cfg: Config, servers_file: str, leases_file: str,
+                       dhcp_only: bool = False, client_dns: Optional[List[str]] = None) -> str:
+    """dnsmasq scoped to the LAN port. ``dhcp_only`` disables its DNS server (port=0) when
+    another program already owns port 53; clients are then given the upstream DNS directly."""
     mask = str(cfg.lan_network.netmask)
     ranges = [f"dhcp-range={a},{b},{mask},{cfg.dhcp_lease_time}" for a, b in cfg.effective_dhcp_ranges()]
-    return "\n".join([
+    lines = [
         "# Managed by multiwan -- scoped to the LAN interface only",
         f"interface={cfg.lan_iface}",
         "bind-interfaces",
         f"listen-address={cfg.lan_ip}",
-        "no-resolv",
-        "no-hosts",
-        f"servers-file={servers_file}",
-        "domain-needed",
-        "bogus-priv",
-        "stop-dns-rebind",
-        "rebind-localhost-ok",
-        "cache-size=1000",
+    ]
+    if dhcp_only:
+        dns = ",".join(client_dns or cfg.fallback_dns)
+        lines += ["port=0", f"dhcp-option=option:dns-server,{dns}"]
+    else:
+        lines += [
+            "no-resolv",
+            "no-hosts",
+            f"servers-file={servers_file}",
+            "domain-needed",
+            "bogus-priv",
+            "stop-dns-rebind",
+            "rebind-localhost-ok",
+            "cache-size=1000",
+            f"dhcp-option=option:dns-server,{cfg.lan_ip}",
+        ]
+    lines += [
         *ranges,
         f"dhcp-option=option:router,{cfg.lan_ip}",
-        f"dhcp-option=option:dns-server,{cfg.lan_ip}",
         "dhcp-authoritative",
         f"dhcp-leasefile={leases_file}",
         "",
-    ])
+    ]
+    return "\n".join(lines)
+
+
+_SS_USER_RE = re.compile(r'\("([^"]+)",pid=(\d+)')
+
+
+def port_owners(runner: Runner, port: int, udp: bool = True) -> List[str]:
+    """Describe the processes listening on a local port, e.g. 'named (pid 812, named.service) on 0.0.0.0:53'."""
+    res = runner.run(["ss", "-H", "-lnp" + ("u" if udp else "t"), f"sport = :{port}"], timeout=5)
+    out = []
+    for line in res.out.splitlines():
+        toks = line.split()
+        local = toks[3] if len(toks) > 3 else "?"
+        for name, pid in _SS_USER_RE.findall(line):
+            unit = ""
+            for cg in read_file(f"/proc/{pid}/cgroup").splitlines():
+                last = cg.rsplit("/", 1)[-1]
+                if last.endswith(".service"):
+                    unit = last
+            out.append(f"{name} (pid {pid}{', ' + unit if unit else ''}) on {local}")
+    return sorted(set(out))
 
 
 def build_servers_file(dns: List[str]) -> str:
@@ -170,8 +203,15 @@ class LanManager:
         self.conf_path = os.path.join(cfg.run_dir, "dnsmasq.conf")
         self.servers_path = os.path.join(cfg.run_dir, "dnsmasq-servers.conf")
         self.leases_path = os.path.join(cfg.state_dir, "dnsmasq.leases")
+        self.err_path = os.path.join(cfg.run_dir, "dnsmasq.err")
         self.proc: Optional[subprocess.Popen] = None
         self.current_dns: List[str] = []
+        self.dhcp_only = False
+        self.problem = ""
+        self.fail_count = 0
+        self.next_start = 0.0
+        self.started_at = 0.0
+        self._restart_now = False
 
     def configure_interface(self) -> bool:
         iface = self.cfg.lan_iface
@@ -200,36 +240,109 @@ class LanManager:
         write_file(self.servers_path, build_servers_file(dns))
         self.current_dns = dns
         if self.running():
-            self.proc.send_signal(signal.SIGHUP)  # re-reads servers-file
-        self.log.info(f"dnsmasq upstream DNS: {', '.join(dns)}")
+            if self.dhcp_only:
+                self._restart_now = True  # DNS servers are in the DHCP options: regenerate
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+            else:
+                self.proc.send_signal(signal.SIGHUP)  # re-reads servers-file
+        self.log.info(f"upstream DNS: {', '.join(dns)}")
 
     def running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
+
+    def _kill_orphans(self) -> None:
+        """Stop dnsmasq instances left over from an earlier multiwan run (same config file)."""
+        res = self.r.run(["pgrep", "-f", f"dnsmasq .*-C {self.conf_path}"], timeout=5)
+        mine = self.proc.pid if self.proc else -1
+        for tok in res.out.split():
+            if tok.isdigit() and int(tok) != mine:
+                try:
+                    os.kill(int(tok), signal.SIGTERM)
+                    self.log.warning(f"stopped leftover dnsmasq pid {tok}")
+                except OSError:
+                    pass
+
+    def _diagnose_exit(self) -> None:
+        err = read_file(self.err_path)
+        code = self.proc.returncode if self.proc else "?"
+        if "listening socket" in err and "in use" in err and not self.dhcp_only:
+            owners = sorted(set(port_owners(self.r, 53, udp=True) + port_owners(self.r, 53, udp=False)))
+            who = "; ".join(owners) or "another program"
+            self.dhcp_only = True
+            self.problem = (f"DNS port 53 is used by {who}. Running dnsmasq for DHCP only; "
+                            "LAN devices get the upstream DNS servers directly.")
+            self.log.warning(self.problem)
+            self.fail_count = 0
+            return
+        if "DHCP" in err and "in use" in err:
+            who = "; ".join(port_owners(self.r, 67, udp=True)) or "another program"
+            self.problem = (f"DHCP port 67 is used by {who}. LAN devices cannot get addresses until "
+                            "it is stopped (it is another DHCP server on this machine).")
+        else:
+            last = err.strip().splitlines()[-1] if err.strip() else "no output"
+            self.problem = f"dnsmasq exited with code {code}: {last}"
+        self.fail_count += 1
+        delay = min(60, 2 ** self.fail_count)
+        self.next_start = time.monotonic() + delay
+        self.log.error(f"{self.problem} (retry in {delay}s)")
 
     def ensure_dnsmasq(self) -> bool:
         if self.running():
             return True
         if self.proc is not None:
-            self.log.error(f"dnsmasq exited with code {self.proc.returncode}; restarting")
+            if self._restart_now:
+                self._restart_now = False
+            else:
+                self._diagnose_exit()
             self.proc = None
+        if time.monotonic() < self.next_start:
+            return False
         if not self.r.which("dnsmasq"):
             return False
         os.makedirs(self.cfg.state_dir, exist_ok=True)
         if not os.path.exists(self.servers_path):
             write_file(self.servers_path, build_servers_file(self.current_dns or self.cfg.fallback_dns))
-        write_file(self.conf_path, build_dnsmasq_conf(self.cfg, self.servers_path, self.leases_path))
+        write_file(self.conf_path, build_dnsmasq_conf(self.cfg, self.servers_path, self.leases_path,
+                                                      self.dhcp_only, self.current_dns))
         if self.r.dry_run:
             return True
         test = self.r.run(["dnsmasq", "--test", "-C", self.conf_path])
         if not test.ok:
-            self.log.error(f"dnsmasq config test failed: {(test.err or test.out).strip()}")
+            self.problem = f"dnsmasq config test failed: {(test.err or test.out).strip()}"
+            self.log.error(self.problem)
+            self.next_start = time.monotonic() + 60
             return False
-        self.proc = subprocess.Popen(
-            ["dnsmasq", "-k", "-C", self.conf_path, "--log-facility=-"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        self.log.info(f"dnsmasq started on {self.cfg.lan_iface} ({self.cfg.lan_ip}) pid {self.proc.pid}")
+        self._kill_orphans()
+        with open(self.err_path, "w") as err:
+            self.proc = subprocess.Popen(
+                ["dnsmasq", "-k", "-C", self.conf_path, "--log-facility=-"],
+                stdout=subprocess.DEVNULL, stderr=err,
+            )
+        self.started_at = time.monotonic()
+        mode = "DHCP only" if self.dhcp_only else "DHCP + DNS"
+        self.log.info(f"dnsmasq started on {self.cfg.lan_iface} ({self.cfg.lan_ip}, {mode}) pid {self.proc.pid}")
         return True
+
+    def healthy(self) -> bool:
+        """Running for a few seconds = it bound its sockets successfully."""
+        ok = self.running() and time.monotonic() - self.started_at > 3
+        if ok and self.fail_count:
+            self.fail_count = 0
+        if ok and self.problem and not self.dhcp_only:
+            self.problem = ""
+        return ok
+
+    def status(self) -> str:
+        if self.r.dry_run:
+            return "dry-run"
+        mode = "DHCP only" if self.dhcp_only else "DHCP + DNS"
+        state = f"running ({mode})" if self.running() else "not running"
+        return f"{state} on {self.cfg.lan_iface}; {self.lease_count()} LAN lease(s)" + \
+            (f". {self.problem}" if self.problem else "")
 
     def lease_count(self) -> int:
         return len([l for l in read_file(self.leases_path).splitlines() if l.strip()])

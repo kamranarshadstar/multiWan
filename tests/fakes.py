@@ -145,7 +145,11 @@ class FakeLan:
 
     def set_upstream_dns(self, dns): self.dns = list(dns)
     def ensure_dnsmasq(self): return True
+    problem = ""
+
     def running(self): return True
+    def healthy(self): return True
+    def status(self): return "running (DHCP + DNS)"
     def has_ip(self): return True
     def lease_count(self): return 0
     def stop(self): pass

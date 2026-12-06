@@ -521,9 +521,9 @@ class Router:
         db.set_build_check("routes", "fail" if bad else ("ok" if active else "warn"),
                            f"missing routes/rules for {bad}" if bad else
                            f"{len(active)} active WAN table(s)" if active else "no active WAN yet")
-        db.set_build_check("dnsmasq", "ok" if self.lan.running() or self.r.dry_run else "fail",
-                           f"{'running' if self.lan.running() else 'not running'} on {self.cfg.lan_iface}; "
-                           f"{self.lan.lease_count()} LAN lease(s)")
+        healthy = self.lan.healthy() or self.r.dry_run
+        db.set_build_check("dnsmasq", ("warn" if self.lan.problem else "ok") if healthy else "fail",
+                           self.lan.status())
         db.set_build_check("lan_ip", "ok" if self.lan.has_ip() else "fail",
                            f"{self.cfg.lan_cidr} on {self.cfg.lan_iface}")
         web_ok = self.web_proc is not None and self.web_proc.poll() is None
