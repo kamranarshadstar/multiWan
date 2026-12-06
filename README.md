@@ -198,4 +198,4 @@ UI's bind guard, CSRF protection and password masking.
   Every adapter keeps at least 1 of 12. Shares change only when one moves by 2 or more, at
   most every 20 s, and connections that already exist never move. The Overview card
   shows each adapter's share. To go back to equal round-robin, set
-  `"weighted_balancing": false` in `/etc/multiwan/config.json`.
+  `"weighted_balancing": false` in `/etc/multiwan/multiwan.json` and restart the service.
