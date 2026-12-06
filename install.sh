@@ -86,6 +86,36 @@ if ! command -v systemctl >/dev/null; then
     echo "No systemd found. Start manually:  PYTHONPATH=/opt/multiwan python3 -m multiwan.daemon"
     exit 0
 fi
+# ---------------------------------------------------------------- Wi-Fi credentials
+# Copy the Wi-Fi this machine is connected to right now into the router, so its adapters
+# connect immediately and internet is not lost when MultiWAN takes over the Wi-Fi.
+if command -v nmcli >/dev/null; then
+    UUID=$(nmcli -t -f UUID,TYPE connection show --active 2>/dev/null | awk -F: '$2=="802-11-wireless"{print $1; exit}')
+    if [ -n "$UUID" ]; then
+        SSID=$(nmcli -s -g 802-11-wireless.ssid connection show "$UUID" 2>/dev/null)
+        KEYMGMT=$(nmcli -s -g 802-11-wireless-security.key-mgmt connection show "$UUID" 2>/dev/null)
+        PSK=$(nmcli -s -g 802-11-wireless-security.psk connection show "$UUID" 2>/dev/null)
+        FREQ=$(nmcli -t -f ACTIVE,FREQ device wifi 2>/dev/null | awk -F: '$1=="yes"{print $2+0; exit}')
+        case "$KEYMGMT" in ""|none|wpa-psk|sae) ok=1 ;; *) ok=0 ;; esac
+        if [ -n "$SSID" ] && [ "$ok" -eq 1 ]; then
+            BAND=any; [ "${FREQ:-0}" -ge 5000 ] && BAND=5ghz
+            PYTHONPATH=/opt/multiwan python3 - "$SSID" "$PSK" "$BAND" <<'PY' || echo "  Could not copy the current Wi-Fi settings; enter them in the Web UI."
+import sys
+from multiwan.db import Database
+ssid, psk, band = sys.argv[1:4]
+db = Database("/var/lib/multiwan/multiwan.db")
+db.init_schema()
+if not db.get_wifi_config().get("ssid"):
+    db.set_wifi_config(ssid, psk, band, 86400, 900)
+    db.log("info", "install", f"using the current Wi-Fi '{ssid}' ({band}) for the router adapters")
+    print(f"  Router will join your current Wi-Fi '{ssid}' ({band}); change it any time in the Web UI.")
+PY
+        elif [ -n "$SSID" ]; then
+            echo "  Current Wi-Fi '$SSID' uses $KEYMGMT; enter Wi-Fi settings in the Web UI after install."
+        fi
+    fi
+fi
+
 say "Enabling the multiwan service (starts on every boot)"
 install -m 0644 "$SRC/systemd/multiwan.service" /etc/systemd/system/multiwan.service
 systemctl daemon-reload

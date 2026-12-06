@@ -125,6 +125,12 @@ class Database:
         c.executescript(SCHEMA)
         with self.write() as w:
             w.execute("INSERT OR IGNORE INTO wifi_config (id, updated_at) VALUES (1, ?)", (time.time(),))
+        # the Wi-Fi password lives here: owner-only permissions
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.chmod(self.path + suffix, 0o600)
+            except OSError:
+                pass
 
     def journal_mode(self) -> str:
         return self.conn().execute("PRAGMA journal_mode").fetchone()[0]

@@ -77,6 +77,8 @@ cd multiWan && sudo ./install.sh
 
 That's all. The installer:
 - installs the packages while the machine still has internet;
+- copies the Wi-Fi you are connected to right now (name, password, band) into the router,
+  so its adapters join it straight away and you don't lose internet;
 - on a laptop, keeps it running with the lid closed and turns off suspend (`--keep-sleep` skips this);
 - enables the service so it starts on every boot;
 - prints the Ethernet port and the Web UI address it chose.
