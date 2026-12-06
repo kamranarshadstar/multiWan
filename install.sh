@@ -15,7 +15,10 @@ cp "$SRC/README.md" "$SRC/ROUTER_HANDOFF.md" /opt/multiwan/
 chmod 0755 /opt/multiwan/multiwan/dhcp_hook.sh
 if [ ! -f /etc/multiwan/multiwan.json ]; then
     install -m 0644 "$SRC/config/multiwan.json" /etc/multiwan/multiwan.json
-    echo "Installed default config /etc/multiwan/multiwan.json (edit lan_iface / lan_cidr if needed)"
+    echo "Installed config /etc/multiwan/multiwan.json (the LAN Ethernet port is detected automatically)"
+elif grep -q '"lan_iface": *"eth0"' /etc/multiwan/multiwan.json && [ ! -e /sys/class/net/eth0 ]; then
+    sed -i 's/"lan_iface": *"eth0"/"lan_iface": "auto"/' /etc/multiwan/multiwan.json
+    echo "No eth0 on this machine: switched lan_iface to auto-detection"
 fi
 
 if command -v systemctl >/dev/null; then
@@ -24,7 +27,8 @@ if command -v systemctl >/dev/null; then
     systemctl enable multiwan.service
     if [ "${1:-}" != "--no-start" ]; then
         systemctl restart multiwan.service
-        echo "multiwan started. Web UI: http://<lan ip>:8080/ (Ethernet LAN only)"
+        echo "multiwan started. Web UI: http://10.50.0.1:8080/ (from a computer on the Ethernet port)"
+        echo "Detected LAN port: journalctl -u multiwan | grep 'auto-detected LAN'"
     fi
 else
     echo "No systemd: start with  PYTHONPATH=/opt/multiwan python3 -m multiwan.daemon"

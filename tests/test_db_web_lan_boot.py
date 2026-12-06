@@ -116,7 +116,7 @@ def test_web_ui_post_requires_same_origin(db, server):
 
 
 def test_dnsmasq_conf_scoped_to_lan():
-    cfg = Config()
+    cfg = Config(lan_iface="eth0")
     conf = build_dnsmasq_conf(cfg, "/run/s", "/var/l")
     assert "interface=eth0\nbind-interfaces\nlisten-address=10.50.0.1" in conf
     assert "dhcp-range=10.50.0.100,10.50.0.250,255.255.255.0,12h" in conf

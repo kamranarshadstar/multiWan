@@ -21,7 +21,7 @@ def valid_iface(name: str) -> bool:
 @dataclass
 class Config:
     # LAN side
-    lan_iface: str = "eth0"
+    lan_iface: str = "auto"  # "auto" = detect the physical Ethernet port
     lan_cidr: str = "10.50.0.1/24"
     dhcp_range: str = ""  # "start,end" -- derived from lan_cidr when empty
     dhcp_lease_time: str = "12h"
@@ -96,7 +96,7 @@ class Config:
         return int(self.driver_assoc_timeouts.get(driver, self.default_assoc_timeout_sec))
 
     def validate(self) -> None:
-        if not valid_iface(self.lan_iface):
+        if self.lan_iface != "auto" and not valid_iface(self.lan_iface):
             raise ValueError(f"invalid lan_iface {self.lan_iface!r}")
         iface = ipaddress.ip_interface(self.lan_cidr)
         if iface.version != 4:

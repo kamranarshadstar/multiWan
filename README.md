@@ -71,8 +71,14 @@ The full design spec is in [`ROUTER_HANDOFF.md`](ROUTER_HANDOFF.md).
 sudo ./install.sh
 ```
 
-Edit `/etc/multiwan/multiwan.json` if your LAN port isn't `eth0` or you want another
-subnet, then `sudo systemctl restart multiwan`. Connect a computer to the Ethernet port.
+Nothing needs editing. The Ethernet LAN port is **detected automatically** (`"lan_iface": "auto"`):
+- It only considers physical wired ports, so Wi-Fi, Docker, bridges, VPNs and other virtual interfaces are ignored.
+- It prefers the port with a cable plugged in and remembers its choice, so a reboot keeps the same port.
+- If no port exists yet (for example a USB Ethernet adapter), it waits for one.
+- If the chosen port is unplugged and another exists, it restarts and switches to it.
+
+The daemon also writes `/etc/NetworkManager/conf.d/99-multiwan.conf`, so NetworkManager
+leaves the router's interfaces alone after a reboot too. Connect a computer to the Ethernet port.
 It gets an address in 10.50.0.100–250. Open **http://10.50.0.1:8080/** and enter the
 upstream SSID and password.
 
@@ -89,7 +95,7 @@ sudo PYTHONPATH=/opt/multiwan python3 -m multiwan.daemon --config /etc/multiwan/
 
 | Key | Default | Meaning |
 |---|---|---|
-| `lan_iface` | `eth0` | Ethernet LAN interface (must not be Wi-Fi) |
+| `lan_iface` | `auto` | Ethernet LAN port; `auto` detects it, or give a name such as `enp3s0` |
 | `lan_cidr` | `10.50.0.1/24` | Router LAN address and prefix |
 | `dhcp_range` | derived (`.100`–`.250`) | `"start,end"` override |
 | `ui_port` | `8080` | Web UI port (always bound to the LAN IP only) |
@@ -135,6 +141,8 @@ UI's bind guard, CSRF protection and password masking.
 
 - Hardware-dependent behaviour (real association, DHCP, driver MAC support) can only be
   checked on the router itself. Look at the *Router build health* panel after the first start.
+- To give the interfaces back to NetworkManager, delete
+  `/etc/NetworkManager/conf.d/99-multiwan.conf` and run `nmcli general reload`.
 - The Web UI has no login. It is reachable only from the Ethernet LAN, so anyone on that
   LAN can change the Wi-Fi settings.
 - The router's own traffic (such as dnsmasq's upstream DNS queries) uses default routes in

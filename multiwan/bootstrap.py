@@ -221,3 +221,40 @@ class Bootstrap:
         self.check_conflicts()
         self.stop_system_dnsmasq()
         return results
+
+
+NM_CONF_DIR = "/etc/NetworkManager/conf.d"
+NM_CONF_NAME = "99-multiwan.conf"
+
+
+def build_nm_unmanaged(names: List[str]) -> str:
+    devs = ";".join(f"interface-name:{n}" for n in sorted(set(names)))
+    return ("# Managed by multiwan: NetworkManager must not touch the router's interfaces.\n"
+            "# Delete this file (and run: nmcli general reload) to give them back to NetworkManager.\n"
+            f"[keyfile]\nunmanaged-devices={devs}\n")
+
+
+def persist_nm_unmanaged(names: List[str], runner: Runner, log, conf_dir: str = NM_CONF_DIR) -> bool:
+    """Persistently mark the LAN port and Wi-Fi WAN adapters unmanaged in NetworkManager so it
+    cannot grab them at boot before multiwan starts. Names only ever accumulate, so an unplugged
+    adapter is still protected when it comes back. Returns True if the file changed."""
+    if not os.path.isdir(os.path.dirname(conf_dir)) or runner.dry_run:
+        return False  # NetworkManager not installed
+    path = os.path.join(conf_dir, NM_CONF_NAME)
+    existing: List[str] = []
+    for line in read_file(path).splitlines():
+        if line.startswith("unmanaged-devices="):
+            existing = [x.split(":", 1)[1] for x in line.split("=", 1)[1].split(";") if ":" in x]
+    wanted = sorted(set(existing) | set(names))
+    content = build_nm_unmanaged(wanted)
+    if read_file(path) == content.strip():
+        return False
+    try:
+        write_file(path, content)
+    except OSError as exc:
+        log.warning(f"could not write {path}: {exc}")
+        return False
+    if runner.which("nmcli"):
+        runner.run(["nmcli", "general", "reload", "conf"], timeout=10)
+    log.info(f"NetworkManager will permanently ignore: {', '.join(wanted)}")
+    return True

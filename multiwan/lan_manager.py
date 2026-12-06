@@ -5,10 +5,77 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import time
 from typing import List, Optional
 
-from .config import Config
+from .config import Config, valid_iface
 from .util import Runner, read_file, write_file
+
+VIRTUAL_PREFIXES = ("lo", "wl", "veth", "docker", "br-", "virbr", "vnet", "tun", "tap", "wg",
+                    "tailscale", "zt", "vmnet", "vboxnet", "ppp", "bond", "team", "dummy")
+ARPHRD_ETHER = "1"
+
+
+def ethernet_candidates(sysfs: str, exclude: List[str] = ()) -> List[str]:
+    """Physical wired Ethernet ports: real device behind it, ARP type Ethernet, not Wi-Fi,
+    not a bridge/bond/tunnel/container interface."""
+    try:
+        names = sorted(os.listdir(sysfs))
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        if name in exclude or not valid_iface(name) or name.startswith(VIRTUAL_PREFIXES):
+            continue
+        base = os.path.join(sysfs, name)
+        if not os.path.exists(os.path.join(base, "device")):
+            continue  # virtual interface (no hardware behind it)
+        if read_file(os.path.join(base, "type")) != ARPHRD_ETHER:
+            continue
+        if any(os.path.exists(os.path.join(base, d))
+               for d in ("wireless", "phy80211", "bridge", "bonding", "tun_flags")):
+            continue
+        out.append(name)
+    return out
+
+
+def has_carrier(sysfs: str, name: str) -> bool:
+    return read_file(os.path.join(sysfs, name, "carrier"), "0") == "1"
+
+
+def detect_lan_iface(cfg: Config, runner: Runner, log=None, carrier_wait: float = 5.0) -> Optional[str]:
+    """Pick the LAN Ethernet port automatically.
+
+    Order: the port chosen last time (stable across reboots) -> a port with a cable
+    plugged in -> first port by name. With several unplugged ports, links are brought up
+    briefly so a just-connected cable can be seen.
+    """
+    sysfs = cfg.sysfs_net
+    cands = ethernet_candidates(sysfs, list(cfg.exclude_ifaces))
+    if not cands:
+        return None
+    saved = read_file(os.path.join(cfg.state_dir, "lan_iface"))
+    if saved in cands:
+        return saved
+    if len(cands) > 1 and not any(has_carrier(sysfs, c) for c in cands) and not runner.dry_run:
+        for c in cands:
+            runner.run(["ip", "link", "set", "dev", c, "up"])
+        deadline = time.monotonic() + carrier_wait
+        while time.monotonic() < deadline and not any(has_carrier(sysfs, c) for c in cands):
+            time.sleep(0.2)
+    with_cable = [c for c in cands if has_carrier(sysfs, c)]
+    choice = (with_cable or cands)[0]
+    if log:
+        log.info(f"auto-detected LAN Ethernet port {choice} (candidates: {', '.join(cands)}"
+                 f"{'; cable detected' if with_cable else '; no cable detected yet'})")
+    return choice
+
+
+def remember_lan_iface(cfg: Config, name: str) -> None:
+    try:
+        write_file(os.path.join(cfg.state_dir, "lan_iface"), name + "\n")
+    except OSError:
+        pass
 
 
 def build_dnsmasq_conf(cfg: Config, servers_file: str, leases_file: str) -> str:

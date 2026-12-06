@@ -28,10 +28,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
-from .bootstrap import Bootstrap
+from .bootstrap import Bootstrap, persist_nm_unmanaged
 from .config import Config, load_config
 from .db import Database, DbLogger
-from .lan_manager import LanManager
+from .lan_manager import LanManager, detect_lan_iface, ethernet_candidates, remember_lan_iface
 from .net_engine import NetEngine, WanSpec, slot_mark, slot_table
 from .util import Runner
 from .wifi_manager import Lease, WifiManager, random_mac
@@ -40,6 +40,9 @@ NEW, IDLE, ASSOCIATING, DHCP, HEALTHCHECK = "new", "idle", "associating", "dhcp"
 ACTIVE, DEGRADED, DRAINING, ROTATING, ERROR = "active", "degraded", "draining", "rotating", "error"
 REMOVED = "removed"
 
+LAN_CHECK_SEC = 5
+LAN_SWITCH_AFTER_SEC = 15
+EXIT_RESTART = 3  # systemd (Restart=on-failure) restarts us to re-detect the LAN port
 LINK_CHECK_SEC = 5
 METRICS_SEC = 5
 BUILD_CHECK_SEC = 60
@@ -132,6 +135,12 @@ class Router:
         self._persisted: Dict[str, tuple] = {}
         self.web_proc: Optional[subprocess.Popen] = None
         self.web_restart_at = 0.0
+        self.lan_auto = False
+        self.lan_missing_since: Optional[float] = None
+        self.next_lan_check = 0.0
+        self.restart_requested = False
+        self.nm_persist: Optional[Callable[[List[str]], object]] = None
+        self._nm_names: set = set()
 
     # ------------------------------------------------------------------ utils
     def _default_health(self, a: Adapter) -> bool:
@@ -522,6 +531,37 @@ class Router:
             bootstrap.check_sysctls()
         db.prune_logs()
 
+    # ------------------------------------------------------------- LAN port
+    def check_lan(self, now: float) -> None:
+        """Re-apply the LAN IP after a cable/USB-adapter replug; if an auto-detected port
+        vanished and another Ethernet port exists, ask for a restart to switch to it."""
+        if now < self.next_lan_check or self.r.dry_run:
+            return
+        self.next_lan_check = now + LAN_CHECK_SEC
+        iface = self.cfg.lan_iface
+        if not os.path.exists(os.path.join(self.cfg.sysfs_net, iface)):
+            if self.lan_missing_since is None:
+                self.lan_missing_since = now
+                self.log.warning(f"LAN port {iface} disappeared")
+            others = [c for c in ethernet_candidates(self.cfg.sysfs_net, self.cfg.exclude_ifaces) if c != iface]
+            if self.lan_auto and others and now - self.lan_missing_since >= LAN_SWITCH_AFTER_SEC:
+                self.log.warning(f"switching LAN to {others[0]}; restarting daemon")
+                self.restart_requested = True
+            return
+        if self.lan_missing_since is not None:
+            self.log.info(f"LAN port {iface} is back")
+            self.lan_missing_since = None
+        if not self.lan.has_ip():
+            self.lan.configure_interface()
+
+    def persist_nm(self) -> None:
+        if self.nm_persist is None:
+            return
+        names = {self.cfg.lan_iface} | set(self.adapters)
+        if not names <= self._nm_names:
+            self._nm_names |= names
+            self.nm_persist(sorted(self._nm_names))
+
     # ---------------------------------------------------------------- web ui
     def supervise_web_ui(self, now: float) -> None:
         if self.r.dry_run or (self.web_proc and self.web_proc.poll() is None):
@@ -542,7 +582,9 @@ class Router:
         with self.lock:
             now = self.clock()
             self.load_wifi_config()
+            self.check_lan(now)
             self.hotplug()
+            self.persist_nm()
             self.schedule_rotation(now)
             for a in list(self.adapters.values()):
                 self.step(a, now)
@@ -605,8 +647,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     runner = Runner(dry_run=args.dry_run)
     log.info(f"multiwan daemon starting (LAN {cfg.lan_iface} {cfg.lan_cidr}{', dry-run' if args.dry_run else ''})")
 
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+
     boot = Bootstrap(db, runner, DbLogger(db, "bootstrap"), auto_install=cfg.auto_install)
     boot.run()
+
+    lan_auto = cfg.lan_iface == "auto"
+    lan_iface = resolve_lan_iface(cfg, runner, db, log, stop)
+    if lan_iface is None:
+        return 0  # stopped while waiting for an Ethernet port
+    cfg.lan_iface = lan_iface
 
     lan = LanManager(cfg, runner, DbLogger(db, "lan"))
     lan.configure_interface()
@@ -615,11 +667,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     net.apply_ruleset([], force=True)  # firewall + privacy filter before any WAN comes up
     wifi = WifiManager(cfg, runner, DbLogger(db, "wifi"))
     router = Router(cfg, db, runner, wifi, net, lan, log)
+    router.lan_auto = lan_auto
+    router.nm_persist = lambda names: persist_nm_unmanaged(names, runner, DbLogger(db, "bootstrap"))
 
-    stop = threading.Event()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: stop.set())
-    while not stop.is_set():
+    while not stop.is_set() and not router.restart_requested:
         started = time.monotonic()
         try:
             router.tick(boot)
@@ -628,7 +679,35 @@ def main(argv: Optional[List[str]] = None) -> int:
         stop.wait(max(0.05, cfg.tick_sec - (time.monotonic() - started)))
     router.shutdown(teardown=not args.no_teardown)
     _lock_handle.close()
-    return 0
+    return EXIT_RESTART if router.restart_requested else 0
+
+
+def resolve_lan_iface(cfg: Config, runner: Runner, db: Database, log, stop: threading.Event) -> Optional[str]:
+    """Return the LAN Ethernet port, waiting (without giving up) until one exists.
+
+    ``lan_iface: "auto"`` detects it; an explicit name is waited for (e.g. a USB adapter
+    that appears late at boot). The choice is remembered so reboots keep the same port.
+    """
+    auto = cfg.lan_iface == "auto"
+    warned = False
+    while not stop.is_set():
+        if auto:
+            name = detect_lan_iface(cfg, runner, log)
+        else:
+            name = cfg.lan_iface if (runner.dry_run or os.path.exists(
+                os.path.join(cfg.sysfs_net, cfg.lan_iface))) else None
+        if name:
+            remember_lan_iface(cfg, name)
+            db.set_build_check("lan_iface", "ok", f"{name} ({'auto-detected' if auto else 'from config'})")
+            return name
+        msg = ("no wired Ethernet port found -- plug in an Ethernet port/USB-Ethernet adapter"
+               if auto else f"configured LAN port {cfg.lan_iface} not found")
+        db.set_build_check("lan_iface", "fail", msg + "; waiting")
+        if not warned:
+            log.error(msg + "; waiting for it to appear")
+            warned = True
+        stop.wait(5)
+    return None
 
 
 if __name__ == "__main__":
