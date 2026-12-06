@@ -260,3 +260,27 @@ def persist_nm_unmanaged(names: List[str], runner: Runner, log, conf_dir: str = 
         runner.run(["nmcli", "general", "reload", "conf"], timeout=10)
     log.info(f"NetworkManager will permanently ignore: {', '.join(wanted)}")
     return True
+
+
+def persist_firewalld_zone(iface: str, runner: Runner, log) -> str:
+    """Keep the LAN port in its current firewalld zone across reboots.
+
+    Some setups bind the zone through NetworkManager (connection.zone). Once the port is
+    unmanaged, NetworkManager no longer applies it at boot and firewalld would fall back
+    to the default zone, blocking LAN DHCP/DNS/forwarding. Returns the zone ("" if none)."""
+    if runner.dry_run or not runner.which("firewall-cmd"):
+        return ""
+    if runner.run(["firewall-cmd", "--state"], timeout=10).out.strip() != "running":
+        return ""
+    zone = runner.run(["firewall-cmd", f"--get-zone-of-interface={iface}"], timeout=10).out.strip()
+    if not zone or zone == "no zone":
+        return ""
+    perm = runner.run(["firewall-cmd", "--permanent", f"--zone={zone}", "--list-interfaces"], timeout=10)
+    if iface in perm.out.split():
+        return zone
+    res = runner.run(["firewall-cmd", "--permanent", f"--zone={zone}", f"--change-interface={iface}"], timeout=15)
+    if res.ok:
+        log.info(f"firewalld: {iface} saved permanently in zone '{zone}' (survives reboot without NetworkManager)")
+    else:
+        log.warning(f"firewalld: could not save {iface} in zone '{zone}': {(res.err or res.out).strip()}")
+    return zone

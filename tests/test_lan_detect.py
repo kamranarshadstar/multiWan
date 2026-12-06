@@ -206,3 +206,31 @@ def test_port_owner_address_filter():
     owners = port_owners(r, 53, addresses=["192.168.50.254"])
     assert len(owners) == 1 and owners[0].startswith("unbound (pid 945") and owners[0].endswith("on 192.168.50.254:53")
     assert port_owners(r, 53, addresses=["10.0.0.1"]) == []
+
+
+class FwRunner(FakeRunner):
+    def __init__(self, permanent=""):
+        super().__init__(which={"firewall-cmd"})
+        self.permanent = permanent
+
+    def run(self, args, input=None, timeout=30):
+        from multiwan.util import CmdResult
+        self.history.append(list(args))
+        a = " ".join(args)
+        if "--state" in a:
+            return CmdResult(0, "running\n", "")
+        if "--get-zone-of-interface" in a:
+            return CmdResult(0, "lan\n", "")
+        if "--list-interfaces" in a:
+            return CmdResult(0, self.permanent, "")
+        return CmdResult(0, "success\n", "")
+
+
+def test_firewalld_zone_is_made_permanent():
+    from multiwan.bootstrap import persist_firewalld_zone
+    r = FwRunner()
+    assert persist_firewalld_zone("enp0s25", r, NullLog()) == "lan"
+    assert ["firewall-cmd", "--permanent", "--zone=lan", "--change-interface=enp0s25"] in r.history
+    r2 = FwRunner(permanent="enp0s25\n")
+    persist_firewalld_zone("enp0s25", r2, NullLog())
+    assert not any("--change-interface=enp0s25" in c for c in r2.history)
