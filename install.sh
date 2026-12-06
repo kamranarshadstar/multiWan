@@ -159,6 +159,15 @@ if [ -s /var/lib/multiwan/lan_cidr ]; then
     echo "  Ethernet LAN port : $(cat /var/lib/multiwan/lan_iface)"
     echo "  Web UI            : http://$IP:$PORT/   (from a device plugged into that port)"
     echo "  Logs              : journalctl -u multiwan -f"
+    # The restart briefly drops the Wi-Fi uplinks (new random MACs, new leases): wait for the
+    # internet so a command chained after this one (e.g. git push) does not fail.
+    printf '  Internet          : '
+    i=0
+    while [ $i -lt 90 ]; do
+        if getent hosts github.com >/dev/null 2>&1; then echo "back (after ${i}s)"; break; fi
+        sleep 1; i=$((i + 1))
+    done
+    [ $i -ge 90 ] && echo "not back after 90s; check the Web UI"
 else
     echo "MultiWAN started but has not found a wired Ethernet port yet."
     echo "Plug in an Ethernet cable/adapter; it is picked up automatically. Logs: journalctl -u multiwan -f"
