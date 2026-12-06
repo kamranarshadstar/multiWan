@@ -117,6 +117,8 @@ class FakeNet:
         self.flushed: List[int] = []
 
     def apply_ruleset(self, wans, force=False):
+        wans = list(wans)
+        self.last_specs = wans
         snap = sorted((w.iface, w.balanced) for w in wans)
         if not self.rulesets or self.rulesets[-1] != snap:
             self.rulesets.append(snap)

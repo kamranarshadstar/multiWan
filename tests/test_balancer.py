@@ -50,3 +50,17 @@ def test_weighted_numgen_map():
         WanSpec("wlan0", 1, "10.0.0.5", 24, "10.0.0.1", True, weight=9),
         WanSpec("wlan1", 2, "10.1.0.5", 24, "10.1.0.1", True, weight=3)])
     assert "numgen inc mod 12 map { 0-8 : 100, 9-11 : 200 }" in rs
+
+
+def test_validate_settings():
+    import pytest
+    from multiwan.balancer import validate_settings
+    ok = validate_settings({"mode": "manual", "use_load": False,
+                            "adapters": {"wlan0": {"enabled": True, "weight": 4}, "wlan1": {"enabled": False, "weight": 1}}})
+    assert ok["mode"] == "manual" and ok["adapters"]["wlan0"]["weight"] == 4
+    for bad in ({"mode": "fastest"}, {"use_load": "yes"},
+                {"adapters": {"wlan0": {"enabled": True, "weight": 0}}},
+                {"adapters": {"wlan0": {"enabled": True, "weight": 11}}},
+                {"adapters": {"bad name!": {"enabled": True, "weight": 1}}}):
+        with pytest.raises(ValueError):
+            validate_settings(bad)

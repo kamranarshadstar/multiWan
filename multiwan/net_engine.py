@@ -48,6 +48,7 @@ class WanSpec:
     gateway: str = ""
     balanced: bool = False  # receives new connections
     weight: int = 1  # share of each round of new connections (weighted round-robin)
+    kill_sec: int = 0  # >0: this WAN's existing connections are being reset ("kill connections")
 
     @property
     def mark(self) -> int:
@@ -98,6 +99,8 @@ def build_ruleset(lan_iface: str, lan_cidr: str, wans: Iterable[WanSpec]) -> str
     a(f"delete table ip {TABLE}")
     a(f"table ip {TABLE} {{")
     a(f"  set wan_ifs {{ type ifname;{elements} }}")
+    killed = ", ".join(f"{w.mark} timeout {int(w.kill_sec)}s" for w in wans if w.kill_sec > 0)
+    a(f"  set killed_marks {{ type mark; flags timeout;{f' elements = {{ {killed} }}' if killed else ''} }}")
     a("")
     # ---- per-connection load balancing --------------------------------
     a("  chain mark_pre {")
@@ -174,6 +177,10 @@ def build_ruleset(lan_iface: str, lan_cidr: str, wans: Iterable[WanSpec]) -> str
     a("  chain forward {")
     a("    type filter hook forward priority filter; policy drop;")
     a("    oifname @wan_ifs tcp flags syn tcp option maxseg size set rt mtu")
+    # "kill connections": answer every packet of that WAN's existing flows with a reset, so
+    # both the LAN device and the server drop them at once (instead of hanging until timeout)
+    a("    meta l4proto tcp ct mark @killed_marks reject with tcp reset")
+    a("    ct mark @killed_marks reject")
     a("    ct state established,related accept")
     a("    ct state invalid drop")
     # LAN devices must not reach the Wi-Fi networks' own hosts or other private ranges

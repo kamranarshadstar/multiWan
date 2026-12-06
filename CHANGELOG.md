@@ -4,6 +4,18 @@ The running version is shown in the Web UI header and under Settings → About t
 installation. The version number is in `multiwan/__init__.py` and `pyproject.toml`
 (kept equal by a test); `install.sh` also records the exact git commit it installed.
 
+## 0.7.0 (2026-12-07)
+- Load balancing tab: Automatic (signal + free speed, optionally ignoring current load),
+  Equal, or Manual weights (1-10 per adapter); enable/disable each adapter for new
+  connections (the last enabled one cannot be disabled); live capacity, use, free speed
+  and share per adapter.
+- "Kill connections" button per adapter (cards and Load balancing tab): its connections
+  are answered with TCP resets for 8 s so devices and servers drop them at once, the
+  adapter takes no new connections meanwhile, then leftovers are removed from conntrack.
+- Text you highlight in the Web UI stays highlighted: the page now only updates parts that
+  changed and leaves a selected area alone until the selection is cleared.
+- Fix: reloading the page on a newly added tab opened the Overview instead.
+
 ## 0.6.0 (2026-12-07)
 - Router health card on the Overview: CPU, memory, CPU temperature, load, disk, swap,
   battery / mains power and uptime, with warnings (memory > 90 %, > 85 °C, disk almost

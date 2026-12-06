@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
+from .balancer import validate_settings as validate_balance
 from .sysmon import SystemSampler, health_warnings
 from .updater import settings as update_settings, valid_window
 from .version import build_info
@@ -111,6 +112,7 @@ def status_payload(db: Database, lan_iface: str = "") -> dict:
         "build": BUILD,
         "update": db.get_state("update", {}) or {},
         "update_settings": update_settings(db),
+        "balance_settings": db.get_state("balance_settings", None) or {},
         "wifi_config": {
             "ssid": cfg.get("ssid", ""),
             "psk_set": bool(cfg.get("psk")),
@@ -238,6 +240,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": str(exc)})
             self.db.set_dhcp_config(clean)
             self.db.log("info", "web_ui", f"LAN DHCP settings updated from {self.client_address[0]}")
+            return self._json(200, {"ok": True, "settings": clean})
+        if path == "/api/balance":
+            try:
+                clean = validate_balance(data)
+            except ValueError as exc:
+                return self._json(400, {"error": str(exc)})
+            present = [r["iface"] for r in self.db.query("SELECT iface FROM adapters WHERE present=1")]
+            if present and all(not clean["adapters"].get(i, {}).get("enabled", True) for i in present):
+                return self._json(400, {"error": "at least one adapter must stay enabled for new connections"})
+            self.db.set_state("balance_settings", clean)
+            self.db.log("info", "web_ui", f"load balancing: mode {clean['mode']}"
+                        + ("" if clean["use_load"] else ", ignoring current load")
+                        + "".join(f", {i} off" for i, v in clean["adapters"].items() if not v["enabled"]))
             return self._json(200, {"ok": True, "settings": clean})
         if path == "/api/update/settings":
             auto, window = data.get("auto"), str(data.get("window", "")).strip()

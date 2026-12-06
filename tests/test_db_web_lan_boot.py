@@ -220,3 +220,20 @@ def test_live_includes_router_health(db, server):
     st, data = _req(server, "GET", "/api/live")
     sysinfo = json.loads(data)["system"]
     assert sysinfo["mem"]["total"] > 0 and "warnings" in sysinfo and sysinfo["cpus"] >= 1
+
+
+def test_balance_api(db, server):
+    hdr = {"Content-Type": "application/json", "X-Requested-With": "multiwan"}
+    db.upsert_adapter("wlan0", state="active", slot=1, present=1)
+    db.upsert_adapter("wlan1", state="active", slot=2, present=1)
+    body = {"mode": "manual", "use_load": True, "adapters": {"wlan0": {"enabled": True, "weight": 5},
+                                                             "wlan1": {"enabled": False, "weight": 1}}}
+    st, _ = _req(server, "POST", "/api/balance", body, hdr)
+    assert st == 200 and db.get_state("balance_settings")["adapters"]["wlan0"]["weight"] == 5
+    body["adapters"]["wlan0"]["enabled"] = False
+    st, data = _req(server, "POST", "/api/balance", body, hdr)
+    assert st == 400 and b"at least one" in data
+    st, _ = _req(server, "POST", "/api/balance", {"mode": "nope"}, hdr)
+    assert st == 400
+    st, _ = _req(server, "POST", "/api/actions", {"action": "kill", "target": "wlan0"}, hdr)
+    assert st == 200

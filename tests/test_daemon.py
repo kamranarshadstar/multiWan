@@ -289,3 +289,51 @@ def test_equal_balancing_when_disabled(env):
     wifi.link_info = lambda i: {"connected": i in wifi.sup, "signal_dbm": -50 if i == "wlan0" else -80}
     run(r, clock, 12)
     assert {a.weight for a in r.adapters.values()} == {6}
+
+
+def _weights(r):
+    return {i: (a.balance_on, a.weight) for i, a in r.adapters.items()}
+
+
+def test_balance_settings_modes_and_disable(env):
+    r, db, clock, wifi, net, *_ = env()
+    run(r, clock, 12)
+    db.set_state("balance_settings", {"mode": "manual", "use_load": True,
+                                      "adapters": {"wlan0": {"enabled": True, "weight": 3},
+                                                   "wlan1": {"enabled": True, "weight": 1}}})
+    run(r, clock, 6)
+    assert _weights(r) == {"wlan0": (True, 9), "wlan1": (True, 3)}
+    db.set_state("balance_settings", {"mode": "equal", "use_load": True,
+                                      "adapters": {"wlan1": {"enabled": False, "weight": 1}}})
+    run(r, clock, 6)
+    assert sorted(net.balanced()) == ["wlan0"] and r.adapters["wlan0"].weight == 12
+    st = db.get_state("balance")
+    assert st["mode"] == "equal" and st["adapters"]["wlan1"]["enabled"] is False
+    assert st["adapters"]["wlan1"]["share_pct"] == 0 and st["adapters"]["wlan0"]["share_pct"] == 100
+
+
+def test_disabling_every_adapter_never_cuts_the_lan_off(env):
+    r, db, clock, wifi, net, *_ = env()
+    db.set_state("balance_settings", {"mode": "equal", "use_load": True,
+                                      "adapters": {"wlan0": {"enabled": False, "weight": 1},
+                                                   "wlan1": {"enabled": False, "weight": 1}}})
+    run(r, clock, 12)
+    assert sorted(net.balanced()) == ["wlan0", "wlan1"]
+
+
+def test_kill_connections(env):
+    r, db, clock, wifi, net, *_ = env()
+    run(r, clock, 12)
+    a = r.adapters["wlan1"]
+    net.conns[a.mark] = 17
+    aid = db.queue_action("kill", "wlan1")
+    run(r, clock, 1)
+    row = [x for x in db.recent_actions(5) if x["id"] == aid][0]
+    assert row["status"] == "done" and "17 connection" in row["result"]
+    spec = {w.iface: w for w in net.last_specs}
+    assert spec["wlan1"].kill_sec > 0 and not spec["wlan1"].balanced  # reset, and no new connections
+    assert spec["wlan0"].balanced and spec["wlan0"].kill_sec == 0
+    run(r, clock, 15)
+    assert a.mark in net.flushed and a.kill_until == 0
+    spec = {w.iface: w for w in net.last_specs}
+    assert spec["wlan1"].balanced and spec["wlan1"].kill_sec == 0

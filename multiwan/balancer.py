@@ -19,6 +19,7 @@ mark already pins them to an adapter; only new connections follow the new weight
 
 from __future__ import annotations
 
+import re
 from typing import Dict, Optional
 
 SLOTS = 12  # new connections are dealt out in rounds of 12
@@ -107,3 +108,44 @@ class TrafficMeter:
     def forget(self, iface: str) -> None:
         self._last.pop(iface, None)
         self.mbps.pop(iface, None)
+
+
+# ------------------------------------------------------------------ user settings
+MODES = ("weighted", "equal", "manual")
+KILL_SEC = 8  # how long killed connections are answered with resets before conntrack cleanup
+MAX_MANUAL_WEIGHT = 10
+
+
+def default_settings(weighted: bool = True) -> Dict[str, object]:
+    return {"mode": "weighted" if weighted else "equal", "use_load": True, "adapters": {}}
+
+
+def validate_settings(data: Dict[str, object], weighted_default: bool = True) -> Dict[str, object]:
+    """Web UI input -> clean settings. Raises ValueError with a readable message."""
+    if not isinstance(data, dict):
+        raise ValueError("settings must be an object")
+    out = default_settings(weighted_default)
+    mode = data.get("mode", out["mode"])
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {', '.join(MODES)}")
+    out["mode"] = mode
+    use_load = data.get("use_load", True)
+    if not isinstance(use_load, bool):
+        raise ValueError("use_load must be true or false")
+    out["use_load"] = use_load
+    ads = data.get("adapters", {}) or {}
+    if not isinstance(ads, dict):
+        raise ValueError("adapters must be an object")
+    clean: Dict[str, Dict[str, object]] = {}
+    for iface, v in ads.items():
+        if not isinstance(iface, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", iface) or not isinstance(v, dict):
+            raise ValueError(f"invalid adapter entry {iface!r}")
+        enabled = v.get("enabled", True)
+        weight = v.get("weight", 1)
+        if not isinstance(enabled, bool):
+            raise ValueError(f"{iface}: enabled must be true or false")
+        if isinstance(weight, bool) or not isinstance(weight, int) or not 1 <= weight <= MAX_MANUAL_WEIGHT:
+            raise ValueError(f"{iface}: weight must be a whole number 1-{MAX_MANUAL_WEIGHT}")
+        clean[iface] = {"enabled": enabled, "weight": weight}
+    out["adapters"] = clean
+    return out

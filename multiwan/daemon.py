@@ -32,8 +32,10 @@ from typing import Callable, Dict, List, Optional
 
 from .bootstrap import Bootstrap, allow_wan_forward, open_lan_tcp_port, persist_firewalld_zone, persist_nm_unmanaged
 from .config import Config, load_config
-from .balancer import (MIN_REWEIGHT_SEC, TrafficMeter, capacity_mbps, quantize, significant_change,
-                       spare_mbps)
+from .balancer import (KILL_SEC, MIN_REWEIGHT_SEC, TrafficMeter, capacity_mbps, quantize,
+                       significant_change, spare_mbps)
+from .balancer import default_settings as balance_defaults
+from .balancer import validate_settings as validate_balance
 from .updater import NOW_FLAG as UPDATE_NOW_FLAG
 from .version import build_info, version_string
 from .diagnostics import adapter_diagnostics, summarize, system_diagnostics
@@ -90,6 +92,9 @@ class Adapter:
     tx_bytes: int = 0
     active_conns: int = 0
     weight: int = 1
+    balance_on: bool = True  # receives new connections (Load balancing tab: enabled)
+    kill_until: float = 0.0
+    kill_left: int = 0
 
     @property
     def mark(self) -> int:
@@ -102,8 +107,9 @@ class Adapter:
     def spec(self) -> WanSpec:
         l = self.lease
         return WanSpec(self.iface, self.slot, l.ip if l else "", l.prefix if l else 0,
-                       l.gateway if l else "", balanced=self.state == ACTIVE,
-                       weight=self.weight)
+                       l.gateway if l else "",
+                       balanced=self.state == ACTIVE and self.balance_on and not self.kill_left,
+                       weight=self.weight, kill_sec=self.kill_left)
 
 
 def tcp_health_check(source_ip: str, targets: List[str], timeout: float = 3.0) -> bool:
@@ -164,6 +170,7 @@ class Router:
         self._forward_ok: set = set()
         self.meter = TrafficMeter()
         self._reweighed_at = 0.0
+        self._balance_mode = ""
         self._dhcp_updated: Optional[float] = None
         self._dhcp_state = ""
 
@@ -539,32 +546,76 @@ class Router:
 
     def reweight(self, now: float) -> None:
         """Re-split new connections by signal strength and spare speed (see balancer.py)."""
+        bs = self.balance_settings()
+        mode, use_load = bs["mode"], bs["use_load"]
+        per = bs["adapters"]
+        dirty = False
+        for a in self.adapters.values():  # kill windows that have ended: drop what is left
+            if a.kill_until and now >= a.kill_until:
+                a.kill_until, a.kill_left = 0.0, 0
+                self.net.flush_conns(a.mark)
+                self.log.info(f"{a.iface}: connection kill finished; back in the balancer")
+                dirty = True
         info: Dict[str, Dict[str, object]] = {}
         scores: Dict[str, float] = {}
+        candidates: Dict[str, float] = {}
         for a in self.adapters.values():
             used = self.meter.update(a.iface, a.rx_bytes, a.tx_bytes, now)
-            if a.state != ACTIVE:
-                continue
             cap = capacity_mbps(a.link.get("signal_dbm"), a.link.get("link_mbps"), used)
-            scores[a.iface] = spare_mbps(cap, used) if self.cfg.weighted_balancing else 1.0
+            enabled = bool(per.get(a.iface, {}).get("enabled", True))
+            manual = int(per.get(a.iface, {}).get("weight", 1))
             info[a.iface] = {"capacity_mbps": round(cap, 1), "used_mbps": round(used, 1),
-                             "spare_mbps": round(spare_mbps(cap, used), 1)}
+                             "spare_mbps": round(spare_mbps(cap, used), 1), "enabled": enabled,
+                             "manual_weight": manual, "active": a.state == ACTIVE,
+                             "killing": max(0, round(a.kill_until - now)) if a.kill_until else 0,
+                             "weight": 0, "share_pct": 0}
+            if a.state != ACTIVE or a.kill_until:
+                continue
+            score = (1.0 if mode == "equal" else float(manual) if mode == "manual"
+                     else spare_mbps(cap, used) if use_load else cap)
+            candidates[a.iface] = score
+            if enabled:
+                scores[a.iface] = score
+        if not scores and candidates:  # every working adapter is disabled: never cut the LAN off
+            scores = candidates
         for gone in [i for i in self.meter.mbps if i not in self.adapters]:
             self.meter.forget(gone)
         new = quantize(scores)
-        old = {i: a.weight for i, a in self.adapters.items() if a.state == ACTIVE}
-        if new and new != old and (set(new) != set(old) or (significant_change(old, new)
-                                                             and now - self._reweighed_at >= MIN_REWEIGHT_SEC)):
-            for i, w in new.items():
-                self.adapters[i].weight = w
+        old = {i: a.weight for i, a in self.adapters.items() if a.state == ACTIVE and a.balance_on and not a.kill_left}
+        immediate = set(new) != set(old) or (mode != "weighted" and new != old) or mode != self._balance_mode
+        if dirty or (new and new != old and (immediate or (significant_change(old, new)
+                                                           and now - self._reweighed_at >= MIN_REWEIGHT_SEC))):
+            for a in self.adapters.values():
+                a.balance_on = a.iface in new
+                if a.iface in new:
+                    a.weight = new[a.iface]
             self._reweighed_at = now
+            self._balance_mode = mode
             self.net.apply_ruleset([a.spec() for a in self.adapters.values()])
-        total = sum(self.adapters[i].weight for i in new) or 1
-        for i in info:
+        total = sum(new.values()) or 1
+        for i, w in new.items():
             info[i]["weight"] = self.adapters[i].weight
             info[i]["share_pct"] = round(100 * self.adapters[i].weight / total)
-        self.db.set_state("balance", {"mode": "weighted" if self.cfg.weighted_balancing else "equal",
-                                      "slots": total, "adapters": info, "updated": now})
+        self.db.set_state("balance", {"mode": mode, "use_load": use_load, "slots": total,
+                                      "adapters": info, "updated": now})
+
+    def balance_settings(self) -> Dict[str, object]:
+        raw = self.db.get_state("balance_settings", None)
+        try:
+            return validate_balance(raw or {}, self.cfg.weighted_balancing) if raw else \
+                balance_defaults(self.cfg.weighted_balancing)
+        except ValueError:
+            return balance_defaults(self.cfg.weighted_balancing)
+
+    def kill_connections(self, iface: str, now: float) -> str:
+        a = self.adapters[iface]
+        n = self.net.conn_count(a.mark)
+        others = [b for b in self.adapters.values() if b is not a and b.state == ACTIVE and not b.kill_until]
+        a.kill_until, a.kill_left = now + KILL_SEC, KILL_SEC
+        self.net.apply_ruleset([b.spec() for b in self.adapters.values()], force=True)
+        self.log.info(f"{iface}: killing {n} connection(s) (reset for {KILL_SEC}s, then removed)")
+        note = "" if others else "; it is the only active adapter, so new connections wait a few seconds"
+        return f"{iface}: resetting {n} connection(s); devices reconnect through the balancer{note}"
 
     def persist(self) -> None:
         for a in self.adapters.values():
@@ -679,6 +730,11 @@ class Router:
                     self._set_state(a, NEW)
                     self.log.info(f"{a.iface}: reconnect requested from the Web UI")
                     self.db.finish_action(act["id"], True, f"{a.iface} is reconnecting")
+                elif name == "kill":
+                    if a.state not in (ACTIVE, DEGRADED, DRAINING):
+                        self.db.finish_action(act["id"], False, f"{a.iface} has no connections ({a.state})")
+                    else:
+                        self.db.finish_action(act["id"], True, self.kill_connections(a.iface, now))
                 elif name == "rotate":
                     a.rotate_requested = True
                     self.log.info(f"{a.iface}: manual MAC rotation requested")
