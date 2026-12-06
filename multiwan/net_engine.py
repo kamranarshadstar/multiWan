@@ -47,6 +47,7 @@ class WanSpec:
     prefix: int = 0
     gateway: str = ""
     balanced: bool = False  # receives new connections
+    weight: int = 1  # share of each round of new connections (weighted round-robin)
 
     @property
     def mark(self) -> int:
@@ -105,9 +106,13 @@ def build_ruleset(lan_iface: str, lan_cidr: str, wans: Iterable[WanSpec]) -> str
     a("    fib daddr type { local, broadcast, multicast } return")
     a(f"    ip daddr {lan_net} return")
     if balanced:
-        n = len(balanced)
-        mapping = ", ".join(f"{i} : {w.mark}" for i, w in enumerate(balanced))
-        a(f"    ct state new ct mark 0 ct mark set numgen inc mod {n} map {{ {mapping} }}")
+        # weighted round-robin: each WAN owns a run of `weight` consecutive numbers
+        parts, start = [], 0
+        for w in balanced:
+            k = max(1, int(w.weight))
+            parts.append(f"{start} : {w.mark}" if k == 1 else f"{start}-{start + k - 1} : {w.mark}")
+            start += k
+        a(f"    ct state new ct mark 0 ct mark set numgen inc mod {start} map {{ {', '.join(parts)} }}")
     a("    ct mark != 0 meta mark set ct mark")
     a("  }")
     a("")
@@ -242,8 +247,10 @@ class NetEngine:
             self.log.error(f"nft apply failed: {res.err.strip()[:500]}")
             return False
         self.last_ruleset = script
-        names = [w.iface for w in wans if w.balanced and w.has_lease()]
-        self.log.info(f"nftables ruleset applied; balancing new connections across {names or 'none'}")
+        bal = [w for w in wans if w.balanced and w.has_lease()]
+        total = sum(max(1, w.weight) for w in bal)
+        names = ", ".join(f"{w.iface} {max(1, w.weight)}/{total}" for w in bal) or "none"
+        self.log.info(f"nftables ruleset applied; new connections per round: {names}")
         return True
 
     def table_loaded(self) -> bool:

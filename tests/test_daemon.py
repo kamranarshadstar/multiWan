@@ -271,3 +271,21 @@ def test_dhcp_settings_pushed_and_status_published(env):
     db.set_dhcp_config(validate_dhcp({"lease_time": "1h"}, "192.168.50.254/24"))
     run(r, clock, 1)
     assert lan.dhcp["lease_time"] == "1h"
+
+
+def test_weighted_balancing_prefers_stronger_signal(env):
+    r, db, clock, wifi, net, lan, _ = env()
+    sig = {"wlan0": -50, "wlan1": -75}
+    wifi.link_info = lambda i: {"connected": i in wifi.sup, "signal_dbm": sig[i]}
+    run(r, clock, 12)
+    w = {i: a.weight for i, a in r.adapters.items()}
+    assert sum(w.values()) == 12 and w["wlan0"] > w["wlan1"] >= 1
+    bal = db.get_state("balance")
+    assert bal["mode"] == "weighted" and bal["adapters"]["wlan0"]["share_pct"] > 50
+
+
+def test_equal_balancing_when_disabled(env):
+    r, db, clock, wifi, *_ = env(weighted_balancing=False)
+    wifi.link_info = lambda i: {"connected": i in wifi.sup, "signal_dbm": -50 if i == "wlan0" else -80}
+    run(r, clock, 12)
+    assert {a.weight for a in r.adapters.values()} == {6}

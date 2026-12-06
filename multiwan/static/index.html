@@ -349,6 +349,15 @@ function sigBars(pct){
   return `<svg width="22" height="16" viewBox="0 0 22 16" aria-hidden="true">${[0,1,2,3].map(i =>
     `<rect x="${i*6}" y="${12 - i*4}" width="4" height="${4 + i*4}" rx="1" fill="currentColor" opacity="${i < n ? 1 : .22}"/>`).join("")}</svg>`;
 }
+function balanceText(iface) {
+  const b = (status || {}).balance || {}, x = (b.adapters || {})[iface];
+  if (!x) return '<span class="mut">not receiving new connections</span>';
+  const how = b.mode === "weighted"
+    ? ` · ~${x.spare_mbps} of ${x.capacity_mbps} Mbit/s free (using ${x.used_mbps})`
+    : " · equal round-robin";
+  return `<b>${x.share_pct}%</b> <span class="mut">(${x.weight} of every ${b.slots})${how}</span><div class="mini"><i style="width:${x.share_pct}%"></i></div>`;
+}
+
 function adapterCard(a, totalConns){
   const [q, qp, qc] = sigQuality(a.signal_dbm), share = totalConns ? Math.round(100*a.active_conns/totalConns) : 0;
   const busy = /rotat|drain/.test(a.state);
@@ -366,6 +375,7 @@ function adapterCard(a, totalConns){
       <span>MAC</span><span class="mono">${esc(a.mac)}${a.mac && a.perm_mac && a.mac !== a.perm_mac ? ' <span class="mut">(random)</span>' : ""}</span>
       <span>Channel</span><span>${a.channel ?? "—"}${a.freq_mhz ? ` · ${a.freq_mhz} MHz` : ""}${a.link_mbps ? ` · ${a.link_mbps} Mbit/s link` : ""}</span>
       <span>Signal</span><span><b style="color:${qc}">${a.signal_dbm != null ? a.signal_dbm + " dBm" : "—"}</b> <span style="color:${qc}">${q}</span><div class="mini"><i style="width:${qp}%;background:${qc}"></i></div></span>
+      <span>New-connection share</span><span class="bal" data-iface="${esc(a.iface)}">${balanceText(a.iface)}</span>
       <span>Connections</span><span>${a.active_conns} · ${share}% of connections<div class="mini"><i style="width:${share}%"></i></div></span>
       <span>Total traffic</span><span>↓ ${fmtBytes(a.rx_bytes)} · ↑ ${fmtBytes(a.tx_bytes)}</span>
       <span>Table / mark</span><span class="mono">${a.route_table ?? "—"} / ${a.mark ?? "—"}</span>
@@ -419,6 +429,7 @@ function render(){
   ov.textContent = down ? "offline: no active WAN" : fails ? "needs attention" : active < ads.length ? "partly online" : "online";
   $("#lan-name").textContent = status.lan_iface || "";
   $("#updated").textContent = "updated " + new Date().toLocaleTimeString();
+  document.querySelectorAll(".bal").forEach(el => { el.innerHTML = balanceText(el.dataset.iface) });
   renderChecks(); renderLogs(); paintLive();
   const w = status.wifi_config; $("#pskhint").textContent = w.psk_set ? "(saved)" : "(not set)";
   if (!formLoaded) { const f = $("#wifi"); f.ssid.value = w.ssid; f.band.value = w.band;

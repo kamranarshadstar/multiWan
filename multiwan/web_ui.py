@@ -101,6 +101,7 @@ def status_payload(db: Database, lan_iface: str = "") -> dict:
             "updated_at": cfg.get("updated_at"),
         },
         "adapters": db.list_adapters(),
+        "balance": db.get_state("balance", {}) or {},
         "build_checks": db.list_build_checks(),
         "logs": db.recent_logs(300),
     }

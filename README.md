@@ -12,7 +12,7 @@ The full design spec is in [`ROUTER_HANDOFF.md`](ROUTER_HANDOFF.md).
    │      │      │
  wlan0  wlan1  wlanN    each: own MAC, own DHCP lease, own routing table (100·slot), own NAT
    └──────┴──┬───┘
-   nftables: ct state new → numgen inc mod N → ct mark → fwmark → ip rule → table
+   nftables: ct state new → numgen inc mod (sum of weights) → ct mark → fwmark → ip rule → table
              │
            eth0  192.168.50.254/24 · dnsmasq DHCP+DNS · Web UI http://192.168.50.254:8080
 ```
@@ -192,3 +192,10 @@ UI's bind guard, CSRF protection and password masking.
 - The router's own traffic (such as dnsmasq's upstream DNS queries) uses default routes in
   the main table, ordered by slot (metric `100 + slot`). Only forwarded LAN connections
   are round-robined.
+- **Weighted balancing.** New connections are dealt out in rounds of 12. Each active
+  adapter's share is proportional to its estimated spare speed: capacity (from signal
+  strength, plus the Wi-Fi link rate while the adapter is busy) minus its current traffic.
+  Every adapter keeps at least 1 of 12. Shares change only when one moves by 2 or more, at
+  most every 20 s, and connections that already exist never move. The Overview card
+  shows each adapter's share. To go back to equal round-robin, set
+  `"weighted_balancing": false` in `/etc/multiwan/config.json`.

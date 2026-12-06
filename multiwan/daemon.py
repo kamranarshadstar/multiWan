@@ -32,6 +32,8 @@ from typing import Callable, Dict, List, Optional
 
 from .bootstrap import Bootstrap, allow_wan_forward, open_lan_tcp_port, persist_firewalld_zone, persist_nm_unmanaged
 from .config import Config, load_config
+from .balancer import (MIN_REWEIGHT_SEC, TrafficMeter, capacity_mbps, quantize, significant_change,
+                       spare_mbps)
 from .diagnostics import adapter_diagnostics, summarize, system_diagnostics
 from .db import Database, DbLogger
 from .lan_manager import (LanManager, choose_lan_cidr, detect_lan_iface, ethernet_candidates,
@@ -85,6 +87,7 @@ class Adapter:
     rx_bytes: int = 0
     tx_bytes: int = 0
     active_conns: int = 0
+    weight: int = 1
 
     @property
     def mark(self) -> int:
@@ -97,7 +100,8 @@ class Adapter:
     def spec(self) -> WanSpec:
         l = self.lease
         return WanSpec(self.iface, self.slot, l.ip if l else "", l.prefix if l else 0,
-                       l.gateway if l else "", balanced=self.state == ACTIVE)
+                       l.gateway if l else "", balanced=self.state == ACTIVE,
+                       weight=self.weight)
 
 
 def tcp_health_check(source_ip: str, targets: List[str], timeout: float = 3.0) -> bool:
@@ -156,6 +160,8 @@ class Router:
         self.repairs = 0
         self.allow_forward: Optional[Callable[[str], object]] = None
         self._forward_ok: set = set()
+        self.meter = TrafficMeter()
+        self._reweighed_at = 0.0
         self._dhcp_updated: Optional[float] = None
         self._dhcp_state = ""
 
@@ -527,6 +533,36 @@ class Router:
                 a.active_conns = self.net.conn_count(a.mark)
             else:
                 a.active_conns = 0
+        self.reweight(now)
+
+    def reweight(self, now: float) -> None:
+        """Re-split new connections by signal strength and spare speed (see balancer.py)."""
+        info: Dict[str, Dict[str, object]] = {}
+        scores: Dict[str, float] = {}
+        for a in self.adapters.values():
+            used = self.meter.update(a.iface, a.rx_bytes, a.tx_bytes, now)
+            if a.state != ACTIVE:
+                continue
+            cap = capacity_mbps(a.link.get("signal_dbm"), a.link.get("link_mbps"), used)
+            scores[a.iface] = spare_mbps(cap, used) if self.cfg.weighted_balancing else 1.0
+            info[a.iface] = {"capacity_mbps": round(cap, 1), "used_mbps": round(used, 1),
+                             "spare_mbps": round(spare_mbps(cap, used), 1)}
+        for gone in [i for i in self.meter.mbps if i not in self.adapters]:
+            self.meter.forget(gone)
+        new = quantize(scores)
+        old = {i: a.weight for i, a in self.adapters.items() if a.state == ACTIVE}
+        if new and new != old and (set(new) != set(old) or (significant_change(old, new)
+                                                             and now - self._reweighed_at >= MIN_REWEIGHT_SEC)):
+            for i, w in new.items():
+                self.adapters[i].weight = w
+            self._reweighed_at = now
+            self.net.apply_ruleset([a.spec() for a in self.adapters.values()])
+        total = sum(self.adapters[i].weight for i in new) or 1
+        for i in info:
+            info[i]["weight"] = self.adapters[i].weight
+            info[i]["share_pct"] = round(100 * self.adapters[i].weight / total)
+        self.db.set_state("balance", {"mode": "weighted" if self.cfg.weighted_balancing else "equal",
+                                      "slots": total, "adapters": info, "updated": now})
 
     def persist(self) -> None:
         for a in self.adapters.values():

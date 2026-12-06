@@ -45,6 +45,9 @@ class Config:
     dhcp_client: str = "auto"  # auto | udhcpc | dhclient | dhcpcd
     health_targets: List[str] = field(default_factory=lambda: ["1.1.1.1:443", "9.9.9.9:443"])
     health_interval_sec: int = 30
+    # Weighted round-robin: give adapters with better signal / more spare speed more new
+    # connections. False = plain equal round-robin.
+    weighted_balancing: bool = True
     health_fail_threshold: int = 3
     drain_timeout_sec: int = 120
     dhcp_timeout_sec: int = 45
