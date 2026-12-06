@@ -34,6 +34,7 @@ from .bootstrap import Bootstrap, allow_wan_forward, open_lan_tcp_port, persist_
 from .config import Config, load_config
 from .balancer import (MIN_REWEIGHT_SEC, TrafficMeter, capacity_mbps, quantize, significant_change,
                        spare_mbps)
+from .version import build_info, version_string
 from .diagnostics import adapter_diagnostics, summarize, system_diagnostics
 from .db import Database, DbLogger
 from .lan_manager import (LanManager, choose_lan_cidr, detect_lan_iface, ethernet_candidates,
@@ -883,7 +884,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     db.reset_running_actions()
     log = DbLogger(db, "daemon")
     runner = Runner(dry_run=args.dry_run)
-    log.info(f"multiwan daemon starting{' (dry-run)' if args.dry_run else ''}")
+    log.info(f"multiwan {version_string(build_info())} daemon starting{' (dry-run)' if args.dry_run else ''}")
 
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):

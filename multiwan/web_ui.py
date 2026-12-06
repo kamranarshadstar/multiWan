@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
+from .version import build_info
 from .config import valid_iface
 from .db import Database
 from .dhcp import parse_leases, validate_dhcp
@@ -87,11 +88,15 @@ def check_bind_address(bind: str, lan_iface: str, iface_addrs: Optional[list] = 
         raise ValueError(f"{bind} is not assigned to {lan_iface}; refusing to bind")
 
 
+BUILD = build_info()  # read once at start: shows the build that is actually running
+
+
 def status_payload(db: Database, lan_iface: str = "") -> dict:
     cfg = db.get_wifi_config()
     return {
         "now": time.time(),
         "lan_iface": lan_iface,
+        "build": BUILD,
         "wifi_config": {
             "ssid": cfg.get("ssid", ""),
             "psk_set": bool(cfg.get("psk")),
@@ -170,6 +175,8 @@ class Handler(BaseHTTPRequestHandler):
             level = q.get("level", [None])[0]
             limit = int(q.get("limit", ["200"])[0] or 200)
             self._json(200, self.db.recent_logs(limit, level or None))
+        elif path.path == "/api/version":
+            self._json(200, BUILD)
         elif path.path == "/healthz":
             self._json(200, {"ok": True})
         else:

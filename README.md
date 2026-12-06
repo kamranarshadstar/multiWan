@@ -199,3 +199,9 @@ UI's bind guard, CSRF protection and password masking.
   most every 20 s, and connections that already exist never move. The Overview card
   shows each adapter's share. To go back to equal round-robin, set
   `"weighted_balancing": false` in `/etc/multiwan/multiwan.json` and restart the service.
+- **Version.** The dashboard header shows the running version and git commit (for example
+  `v0.5.0 · 1a2b3c4`); Settings → About this installation shows the branch, commit date and
+  install time. "+local changes" means it was installed from a checkout with uncommitted
+  edits. Changes per version are in `CHANGELOG.md`. To release: bump `__version__` in
+  `multiwan/__init__.py` and `version` in `pyproject.toml`, add a CHANGELOG entry, commit,
+  then `git tag vX.Y.Z && git push origin main --tags`.

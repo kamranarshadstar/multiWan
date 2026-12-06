@@ -52,6 +52,17 @@ rm -rf /opt/multiwan/multiwan
 cp -r "$SRC/multiwan" /opt/multiwan/
 cp "$SRC/README.md" "$SRC/ROUTER_HANDOFF.md" /opt/multiwan/
 chmod 0755 /opt/multiwan/multiwan/dhcp_hook.sh
+# Record exactly which build was installed (shown in the Web UI header).
+g() { git -c 'safe.directory=*' -C "$SRC" "$@"; }
+COMMIT=$(g rev-parse --short HEAD 2>/dev/null || true)
+BRANCH=$(g rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+CDATE=$(g log -1 --format=%cI 2>/dev/null || true)
+DIRTY=false
+[ -n "$COMMIT" ] && [ -n "$(g status --porcelain --untracked-files=no 2>/dev/null)" ] && DIRTY=true
+printf '{"commit": "%s", "branch": "%s", "dirty": %s, "commit_date": "%s", "installed_at": "%s"}\n' \
+    "$COMMIT" "$BRANCH" "$DIRTY" "$CDATE" "$(date -Iseconds)" > /opt/multiwan/multiwan/BUILD.json
+VERSION=$(PYTHONPATH=/opt/multiwan python3 -c 'from multiwan.version import build_info, version_string; print(version_string(build_info()))')
+say "Version $VERSION"
 if [ ! -f /etc/multiwan/multiwan.json ]; then
     install -m 0644 "$SRC/config/multiwan.json" /etc/multiwan/multiwan.json
 else

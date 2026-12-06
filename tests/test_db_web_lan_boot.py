@@ -191,3 +191,11 @@ def test_sysctls_and_missing_packages(tmp_path, db):
     assert b.apply_sysctls() and b.check_sysctls()
     assert (proc / "net/ipv4/ip_forward").read_text() == "1"
     assert "net.ipv4.conf.all.rp_filter = 2" in (tmp_path / "99-multiwan.conf").read_text()
+
+
+def test_web_ui_reports_version(db, server):
+    import multiwan
+    st, data = _req(server, "GET", "/api/version")
+    assert st == 200 and json.loads(data)["version"] == multiwan.__version__
+    st, data = _req(server, "GET", "/api/status")
+    assert json.loads(data)["build"]["version"] == multiwan.__version__

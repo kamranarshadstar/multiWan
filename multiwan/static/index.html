@@ -47,6 +47,8 @@ h2{font-size:15px;margin:0}
 .pad{padding:16px}
 .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .between{justify-content:space-between}
+.ver{font-size:12px;color:var(--mut);background:var(--soft);border:1px solid var(--line);border-radius:6px;padding:1px 7px;white-space:nowrap}
+.ver.dev{color:var(--warn);border-color:currentColor}
 .pill{display:inline-flex;align-items:center;gap:5px;font-size:12px;padding:1px 9px;border-radius:999px;border:1px solid currentColor;white-space:nowrap;line-height:19px}
 .pill::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
 .s-ok{color:var(--ok)}.s-warn{color:var(--warn)}.s-fail{color:var(--fail)}.s-info,.s-skip{color:var(--info)}
@@ -108,6 +110,7 @@ details.rep summary::-webkit-details-marker{display:none}
   <div class="wrap">
     <div class="top">
       <h1>MultiWAN Router</h1>
+      <span id="ver" class="ver mono" title="installed version"></span>
       <span id="overall" class="pill s-info">loading</span>
       <span class="spacer"></span>
       <span class="mut" id="updated"></span>
@@ -241,6 +244,10 @@ details.rep summary::-webkit-details-marker{display:none}
       </div>
       <div class="row" style="margin-top:20px"><button class="primary" type="submit">Save &amp; reconnect adapters</button><span class="help" id="saved"></span></div>
     </form>
+    <div class="card pad">
+      <h2 style="margin-bottom:10px">About this installation</h2>
+      <div class="kv" id="about"></div>
+    </div>
   </section>
 </main>
 <div class="toast" id="toast"></div>
@@ -430,11 +437,29 @@ function render(){
   $("#lan-name").textContent = status.lan_iface || "";
   $("#updated").textContent = "updated " + new Date().toLocaleTimeString();
   document.querySelectorAll(".bal").forEach(el => { el.innerHTML = balanceText(el.dataset.iface) });
-  renderChecks(); renderLogs(); paintLive();
+  renderVersion(); renderChecks(); renderLogs(); paintLive();
   const w = status.wifi_config; $("#pskhint").textContent = w.psk_set ? "(saved)" : "(not set)";
   if (!formLoaded) { const f = $("#wifi"); f.ssid.value = w.ssid; f.band.value = w.band;
     f.rotation_hours.value = (w.rotation_interval_sec || 0)/3600; f.stagger_min.value = Math.round((w.stagger_sec || 0)/60);
     f.open_network.checked = !w.psk_set && !!w.ssid; formLoaded = true }
+}
+/* ---------- version ---------- */
+function renderVersion(){
+  const b = status.build || {}; if (!b.version) return;
+  const el = $("#ver"), short = "v" + b.version + (b.commit ? " · " + b.commit : "");
+  el.textContent = short + (b.dirty ? " +local changes" : "");
+  el.classList.toggle("dev", !!b.dirty);
+  el.title = `Version ${b.version}` + (b.commit ? `, commit ${b.commit} on ${b.branch || "?"}` : "") +
+             (b.installed_at ? `\nInstalled ${new Date(b.installed_at).toLocaleString()}` : "");
+  const when = d => d ? new Date(d).toLocaleString() : "—";
+  $("#about").innerHTML = `
+    <span>Version</span><span><b>v${esc(b.version)}</b></span>
+    <span>Git commit</span><span class="mono">${esc(b.commit || "unknown")}${b.dirty ? ' <span class="s-warn">(with uncommitted local changes)</span>' : ""}</span>
+    <span>Branch</span><span class="mono">${esc(b.branch || "—")}</span>
+    <span>Commit date</span><span>${esc(when(b.commit_date))}</span>
+    <span>Installed</span><span>${esc(when(b.installed_at))}</span>`;
+  if (renderVersion.seen && renderVersion.seen !== short) toast(`MultiWAN updated to ${short}; reload the page to get the new interface.`);
+  renderVersion.seen = short;
 }
 async function refreshStatus(){
   try { status = await (await fetch("/api/status")).json(); render() }
