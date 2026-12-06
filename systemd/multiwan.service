@@ -1,0 +1,22 @@
+[Unit]
+Description=MultiWAN multi-Wi-Fi-WAN IPv4 router daemon
+Documentation=file:///opt/multiwan/README.md
+After=network-pre.target systemd-udevd.service
+Wants=network-pre.target
+Conflicts=dnsmasq.service
+
+[Service]
+Type=simple
+Environment=PYTHONPATH=/opt/multiwan
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m multiwan.daemon --config /etc/multiwan/multiwan.json
+Restart=on-failure
+RestartSec=5
+RuntimeDirectory=multiwan
+RuntimeDirectoryPreserve=yes
+StateDirectory=multiwan
+KillMode=mixed
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

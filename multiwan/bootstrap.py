@@ -1,0 +1,223 @@
+"""OS / package-manager detection, dependency install, sysctls and build-health checks.
+
+Missing or failed packages are recorded in SQLite (build_checks + logs) so the Web UI
+can show them.
+"""
+
+from __future__ import annotations
+
+import os
+import platform
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+from .db import Database
+from .util import Runner, read_file, write_file
+
+SYSCTLS: List[Tuple[str, str]] = [
+    ("net.ipv4.ip_forward", "1"),
+    ("net.ipv6.conf.all.disable_ipv6", "1"),
+    ("net.ipv6.conf.default.disable_ipv6", "1"),
+    ("net.ipv4.conf.all.arp_ignore", "1"),
+    ("net.ipv4.conf.all.arp_announce", "2"),
+    ("net.ipv4.conf.all.rp_filter", "2"),
+    ("net.ipv4.conf.default.arp_ignore", "1"),
+    ("net.ipv4.conf.default.arp_announce", "2"),
+    ("net.ipv4.conf.default.rp_filter", "2"),
+]
+SYSCTL_FILE = "/etc/sysctl.d/99-multiwan.conf"
+
+
+@dataclass
+class Requirement:
+    key: str
+    binaries: Tuple[str, ...]  # any of these satisfies the requirement
+    packages: Dict[str, str]  # package manager -> package name
+    critical: bool = True
+
+
+REQUIREMENTS: List[Requirement] = [
+    Requirement("iproute2", ("ip",), {"apt": "iproute2", "dnf": "iproute", "yum": "iproute",
+                                      "pacman": "iproute2", "zypper": "iproute2", "apk": "iproute2"}),
+    Requirement("nftables", ("nft",), {"apt": "nftables", "dnf": "nftables", "yum": "nftables",
+                                       "pacman": "nftables", "zypper": "nftables", "apk": "nftables"}),
+    Requirement("conntrack", ("conntrack",), {"apt": "conntrack", "dnf": "conntrack-tools",
+                                              "yum": "conntrack-tools", "pacman": "conntrack-tools",
+                                              "zypper": "conntrack-tools", "apk": "conntrack-tools"}),
+    Requirement("iw", ("iw",), {"apt": "iw", "dnf": "iw", "yum": "iw", "pacman": "iw",
+                                "zypper": "iw", "apk": "iw"}),
+    Requirement("dnsmasq", ("dnsmasq",), {"apt": "dnsmasq-base", "dnf": "dnsmasq", "yum": "dnsmasq",
+                                          "pacman": "dnsmasq", "zypper": "dnsmasq", "apk": "dnsmasq"}),
+    Requirement("wpa_supplicant", ("wpa_supplicant", "wpa_cli"),
+                {"apt": "wpasupplicant", "dnf": "wpa_supplicant", "yum": "wpa_supplicant",
+                 "pacman": "wpa_supplicant", "zypper": "wpa_supplicant", "apk": "wpa_supplicant"}),
+    Requirement("dhcp_client", ("udhcpc", "dhclient", "dhcpcd", "busybox"),
+                {"apt": "udhcpc", "dnf": "dhcpcd", "yum": "dhclient", "pacman": "dhcpcd",
+                 "zypper": "dhcpcd", "apk": "busybox"}),
+]
+
+PKG_MANAGERS = [
+    ("apt", "apt-get", ["apt-get", "install", "-y", "--no-install-recommends"], ["apt-get", "update"]),
+    ("dnf", "dnf", ["dnf", "install", "-y"], None),
+    ("yum", "yum", ["yum", "install", "-y"], None),
+    ("pacman", "pacman", ["pacman", "-S", "--noconfirm", "--needed"], ["pacman", "-Sy"]),
+    ("zypper", "zypper", ["zypper", "--non-interactive", "install"], None),
+    ("apk", "apk", ["apk", "add"], ["apk", "update"]),
+]
+
+
+def detect_os(os_release: str = "/etc/os-release") -> Dict[str, str]:
+    info = {"id": "unknown", "name": platform.system(), "version": "", "kernel": platform.release()}
+    for line in read_file(os_release).splitlines():
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        v = v.strip().strip('"')
+        if k == "ID":
+            info["id"] = v
+        elif k == "PRETTY_NAME":
+            info["name"] = v
+        elif k == "VERSION_ID":
+            info["version"] = v
+    return info
+
+
+def detect_pkg_manager(runner: Runner) -> Optional[str]:
+    for name, binary, _, _ in PKG_MANAGERS:
+        if runner.which(binary):
+            return name
+    return None
+
+
+def requirement_present(runner: Runner, req: Requirement) -> Optional[str]:
+    for b in req.binaries:
+        p = runner.which(b)
+        if p:
+            return p
+    return None
+
+
+class Bootstrap:
+    def __init__(self, db: Database, runner: Runner, log, auto_install: bool = True,
+                 proc_sys: str = "/proc/sys", sysctl_file: str = SYSCTL_FILE):
+        self.db = db
+        self.r = runner
+        self.log = log
+        self.auto_install = auto_install
+        self.proc_sys = proc_sys
+        self.sysctl_file = sysctl_file
+
+    # -- packages -----------------------------------------------------------
+    def ensure_packages(self) -> Dict[str, bool]:
+        osinfo = detect_os()
+        self.db.set_build_check("os", "info",
+                                f"{osinfo['name']} (id={osinfo['id']}, kernel {osinfo['kernel']})")
+        pm = detect_pkg_manager(self.r)
+        self.db.set_build_check("pkg_manager", "ok" if pm else "warn", pm or "no supported package manager found")
+        results: Dict[str, bool] = {}
+        missing = [req for req in REQUIREMENTS if not requirement_present(self.r, req)]
+        if missing and pm and self.auto_install and not self.r.dry_run:
+            self._install(pm, missing)
+        for req in REQUIREMENTS:
+            path = requirement_present(self.r, req)
+            results[req.key] = bool(path)
+            if path:
+                self.db.set_build_check(f"pkg:{req.key}", "ok", path)
+            else:
+                pkg = req.packages.get(pm or "", "?")
+                detail = f"missing: install package '{pkg}' (provides {'/'.join(req.binaries)})"
+                self.db.set_build_check(f"pkg:{req.key}", "fail" if req.critical else "warn", detail)
+                self.log.error(f"missing dependency {req.key}: {detail}")
+        return results
+
+    def _install(self, pm: str, missing: List[Requirement]) -> None:
+        entry = next(e for e in PKG_MANAGERS if e[0] == pm)
+        _, _, install_cmd, update_cmd = entry
+        pkgs = sorted({req.packages[pm] for req in missing if pm in req.packages})
+        if not pkgs:
+            return
+        self.log.info(f"installing missing packages via {pm}: {' '.join(pkgs)}")
+        if update_cmd:
+            self.r.run(update_cmd, timeout=600)
+        env_cmd = ["env", "DEBIAN_FRONTEND=noninteractive"] if pm == "apt" else []
+        res = self.r.run(env_cmd + install_cmd + pkgs, timeout=1800)
+        if not res.ok:
+            # retry one by one so a single bad package name doesn't block the rest
+            for p in pkgs:
+                r1 = self.r.run(env_cmd + install_cmd + [p], timeout=900)
+                if not r1.ok:
+                    self.log.error(f"package install failed: {p}: {(r1.err or r1.out).strip()[-300:]}")
+
+    # -- sysctls ------------------------------------------------------------
+    def _sysctl_path(self, key: str) -> str:
+        return os.path.join(self.proc_sys, *key.split("."))
+
+    def apply_sysctls(self) -> bool:
+        content = "# Managed by multiwan\n" + "".join(f"{k} = {v}\n" for k, v in SYSCTLS)
+        ok = True
+        if not self.r.dry_run:
+            try:
+                write_file(self.sysctl_file, content)
+            except OSError as exc:
+                self.log.warning(f"could not persist sysctls to {self.sysctl_file}: {exc}")
+            for key, val in SYSCTLS:
+                try:
+                    with open(self._sysctl_path(key), "w") as fh:
+                        fh.write(val)
+                except OSError as exc:
+                    if "ipv6" in key and not os.path.exists(self._sysctl_path(key)):
+                        continue  # IPv6 not compiled in: already IPv4-only
+                    ok = False
+                    self.log.error(f"sysctl {key}={val} failed: {exc}")
+        return ok
+
+    def check_sysctls(self) -> bool:
+        all_ok = True
+        for key, want in SYSCTLS:
+            path = self._sysctl_path(key)
+            if "ipv6" in key and not os.path.exists(path):
+                self.db.set_build_check(f"sysctl:{key}", "ok", "IPv6 not present in kernel")
+                continue
+            have = read_file(path, "?")
+            good = have == want
+            all_ok &= good
+            self.db.set_build_check(f"sysctl:{key}", "ok" if good else "fail", f"have {have}, want {want}")
+        return all_ok
+
+    # -- competing managers -------------------------------------------------
+    def check_conflicts(self) -> None:
+        conflicts = []
+        if self.r.which("systemctl"):
+            for unit in ("iwd", "connman", "wpa_supplicant"):
+                res = self.r.run(["systemctl", "is-active", unit], timeout=5)
+                if res.out.strip() == "active":
+                    conflicts.append(unit)
+            nm = self.r.run(["systemctl", "is-active", "NetworkManager"], timeout=5).out.strip()
+            if nm == "active":
+                self.db.set_build_check("conflict:NetworkManager", "warn",
+                                        "running; multiwan sets each wlan* and the LAN port to unmanaged")
+            else:
+                self.db.set_build_check("conflict:NetworkManager", "ok", "not running")
+        if conflicts:
+            self.db.set_build_check("conflict:wifi_managers", "warn",
+                                    f"active: {', '.join(conflicts)} -- they may fight over wlan*; "
+                                    "disable them (systemctl disable --now <unit>)")
+            self.log.warning(f"competing Wi-Fi managers active: {', '.join(conflicts)}")
+        else:
+            self.db.set_build_check("conflict:wifi_managers", "ok", "no competing Wi-Fi managers active")
+
+    def stop_system_dnsmasq(self) -> None:
+        """A distro dnsmasq service would bind port 53/67 on all interfaces; we run our own."""
+        if not self.r.which("systemctl"):
+            return
+        if self.r.run(["systemctl", "is-active", "dnsmasq"], timeout=5).out.strip() == "active":
+            self.log.warning("stopping system dnsmasq.service (multiwan runs its own eth0-scoped instance)")
+            self.r.run(["systemctl", "disable", "--now", "dnsmasq"], timeout=30)
+
+    def run(self) -> Dict[str, bool]:
+        results = self.ensure_packages()
+        self.apply_sysctls()
+        self.check_sysctls()
+        self.check_conflicts()
+        self.stop_system_dnsmasq()
+        return results

@@ -1,0 +1,635 @@
+"""MultiWAN control daemon.
+
+A single lock-guarded loop drives one small state machine per Wi-Fi adapter. Each
+step only polls state with a deadline (association, DHCP, drain, health) -- no fixed
+sleeps -- so mixed-vendor adapters with slow drivers never stall the others.
+
+Adapter lifecycle::
+
+    new -> associating -> dhcp -> healthcheck -> active <-> degraded
+                ^                                  |
+                |        (daily, one at a time)    v
+             rotating <------------------------ draining
+    any failure -> error (exponential backoff) -> new
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import logging
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional
+
+from .bootstrap import Bootstrap
+from .config import Config, load_config
+from .db import Database, DbLogger
+from .lan_manager import LanManager
+from .net_engine import NetEngine, WanSpec, slot_mark, slot_table
+from .util import Runner
+from .wifi_manager import Lease, WifiManager, random_mac
+
+NEW, IDLE, ASSOCIATING, DHCP, HEALTHCHECK = "new", "idle", "associating", "dhcp", "healthcheck"
+ACTIVE, DEGRADED, DRAINING, ROTATING, ERROR = "active", "degraded", "draining", "rotating", "error"
+REMOVED = "removed"
+
+LINK_CHECK_SEC = 5
+METRICS_SEC = 5
+BUILD_CHECK_SEC = 60
+HEALTHCHECK_WINDOW_SEC = 30
+HEALTHCHECK_RETRY_SEC = 3
+DEGRADED_GIVEUP_SEC = 300
+
+
+@dataclass
+class Adapter:
+    iface: str
+    slot: int
+    driver: str = "unknown"
+    phy: str = ""
+    perm_mac: str = ""
+    mac: str = ""
+    state: str = NEW
+    deadline: float = 0.0
+    retry_at: float = 0.0
+    rotating: bool = False
+    rotate_requested: bool = False
+    mac_randomized: bool = False
+    lease: Optional[Lease] = None
+    last_rot_at: Optional[float] = None
+    next_rot_at: Optional[float] = None
+    error_count: int = 0
+    last_error: str = ""
+    health_fails: int = 0
+    next_health: float = 0.0
+    next_link_check: float = 0.0
+    degraded_since: float = 0.0
+    link: Dict[str, object] = field(default_factory=dict)
+    rx_bytes: int = 0
+    tx_bytes: int = 0
+    active_conns: int = 0
+
+    @property
+    def mark(self) -> int:
+        return slot_mark(self.slot)
+
+    @property
+    def table(self) -> int:
+        return slot_table(self.slot)
+
+    def spec(self) -> WanSpec:
+        l = self.lease
+        return WanSpec(self.iface, self.slot, l.ip if l else "", l.prefix if l else 0,
+                       l.gateway if l else "", balanced=self.state == ACTIVE)
+
+
+def tcp_health_check(source_ip: str, targets: List[str], timeout: float = 3.0) -> bool:
+    """Healthy if any target accepts a TCP connection sourced from this WAN's IP.
+
+    Binding the source IP makes the kernel use the ``from <ip> lookup <table>`` rule,
+    so the probe leaves through that specific adapter.
+    """
+    for t in targets:
+        host, _, port = t.rpartition(":")
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout)
+                s.bind((source_ip, 0))
+                s.connect((host, int(port)))
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+class Router:
+    def __init__(self, cfg: Config, db: Database, runner: Runner, wifi: WifiManager,
+                 net: NetEngine, lan: LanManager, log,
+                 clock: Callable[[], float] = time.time,
+                 health: Optional[Callable[[Adapter], bool]] = None):
+        self.cfg = cfg
+        self.db = db
+        self.r = runner
+        self.wifi = wifi
+        self.net = net
+        self.lan = lan
+        self.log = log
+        self.clock = clock
+        self.health = health or self._default_health
+        self.lock = threading.RLock()  # the single router state lock
+        self.adapters: Dict[str, Adapter] = {}
+        self.wifi_cfg: Dict = {}
+        self.last_rotation_end = 0.0
+        self.next_metrics = 0.0
+        self.next_build_check = 0.0
+        self._persisted: Dict[str, tuple] = {}
+        self.web_proc: Optional[subprocess.Popen] = None
+        self.web_restart_at = 0.0
+
+    # ------------------------------------------------------------------ utils
+    def _default_health(self, a: Adapter) -> bool:
+        if self.r.dry_run:
+            return True
+        return bool(a.lease) and tcp_health_check(a.lease.ip, self.cfg.health_targets)
+
+    def _set_state(self, a: Adapter, state: str, deadline: float = 0.0) -> None:
+        if a.state != state:
+            self.log.debug(f"{a.iface}: {a.state} -> {state}")
+        a.state = state
+        a.deadline = deadline
+
+    def _fail(self, a: Adapter, msg: str, now: float) -> None:
+        a.error_count += 1
+        a.last_error = msg
+        backoff = min(300, 5 * 2 ** min(a.error_count - 1, 6))
+        a.retry_at = now + backoff
+        self.log.error(f"{a.iface}: {msg} (retry in {backoff}s)")
+        if a.rotating:
+            self._end_rotation(a, now, success=False)
+        self._detach(a)
+        self._set_state(a, ERROR)
+
+    def _detach(self, a: Adapter) -> None:
+        """Take an adapter fully off the data path (routes, rules, DHCP, supplicant)."""
+        self.net.remove_main_default(a.iface, a.slot)
+        self.net.teardown_wan_routes(a.iface, a.slot)
+        self.wifi.teardown(a.iface)
+        a.lease = None
+
+    def _interval(self) -> int:
+        return int(self.wifi_cfg.get("rotation_interval_sec") or 0)
+
+    def _stagger(self) -> int:
+        return int(self.wifi_cfg.get("stagger_sec") or 0)
+
+    # ----------------------------------------------------------------- config
+    def load_wifi_config(self) -> None:
+        new = self.db.get_wifi_config()
+        old = self.wifi_cfg
+        self.wifi_cfg = new
+        if not old or old.get("updated_at") == new.get("updated_at"):
+            return
+        creds_changed = any(old.get(k) != new.get(k) for k in ("ssid", "psk", "band"))
+        if creds_changed:
+            self.log.info(f"Wi-Fi settings changed (SSID '{new.get('ssid')}', band {new.get('band')}); "
+                          "pushing to all adapters")
+            for a in self.adapters.values():
+                if a.rotating:
+                    self._end_rotation(a, self.clock(), success=False)
+                if a.state != IDLE:
+                    self._detach(a)
+                a.error_count = 0
+                self._set_state(a, NEW)
+        if old.get("rotation_interval_sec") != new.get("rotation_interval_sec") or \
+                old.get("stagger_sec") != new.get("stagger_sec"):
+            now = self.clock()
+            for a in self.adapters.values():
+                if a.next_rot_at is not None:
+                    a.next_rot_at = self._initial_next_rot(a, now)
+            self.log.info(f"rotation interval {self._interval()}s, stagger {self._stagger()}s")
+
+    def _initial_next_rot(self, a: Adapter, now: float) -> Optional[float]:
+        interval = self._interval()
+        if interval <= 0:
+            return None
+        base = a.last_rot_at if a.last_rot_at else now
+        return base + interval + (a.slot - 1) * self._stagger()
+
+    # ---------------------------------------------------------------- hotplug
+    def hotplug(self) -> None:
+        now = self.clock()
+        present = self.wifi.discover()
+        for iface in present:
+            if iface in self.adapters:
+                continue
+            used = {a.slot for a in self.adapters.values()}
+            free = [s for s in range(1, self.cfg.max_wans + 1) if s not in used]
+            if not free:
+                self.log.warning(f"{iface}: ignoring, max_wans={self.cfg.max_wans} reached")
+                continue
+            a = Adapter(iface=iface, slot=free[0], driver=self.wifi.driver(iface),
+                        phy=self.wifi.phy(iface), perm_mac=self.wifi.mac(iface))
+            a.mac = a.perm_mac
+            self.adapters[iface] = a
+            self.log.info(f"adapter added: {iface} (driver {a.driver}, {a.phy or 'phy?'}, "
+                          f"slot {a.slot}, table/mark {a.table})")
+        for iface in [i for i in self.adapters if i not in present]:
+            a = self.adapters.pop(iface)
+            if a.rotating:
+                self._end_rotation(a, now, success=False)
+            self._detach(a)
+            self.net.flush_conns(a.mark)
+            self.db.upsert_adapter(iface, state=REMOVED, present=0, active_conns=0,
+                                   last_error="unplugged")
+            self._persisted.pop(iface, None)
+            self.log.warning(f"adapter removed: {iface} (slot {a.slot} freed)")
+
+    # --------------------------------------------------------------- rotation
+    def schedule_rotation(self, now: float) -> None:
+        for iface in self.db.take_rotation_requests():
+            if iface in self.adapters:
+                self.adapters[iface].rotate_requested = True
+                self.log.info(f"{iface}: manual MAC rotation requested")
+        if any(a.rotating for a in self.adapters.values()):
+            return  # strictly one adapter offline for rotation at a time
+        manual = [a for a in self.adapters.values() if a.rotate_requested and a.state in (ACTIVE, DEGRADED)]
+        due: List[Adapter] = []
+        if self._interval() > 0 and now - self.last_rotation_end >= self._stagger():
+            due = [a for a in self.adapters.values()
+                   if a.state in (ACTIVE, DEGRADED) and a.next_rot_at is not None and a.next_rot_at <= now]
+        candidates = manual or sorted(due, key=lambda a: a.next_rot_at)
+        if not candidates:
+            return
+        a = candidates[0]
+        others_active = [o for o in self.adapters.values() if o is not a and o.state == ACTIVE]
+        if len(self.adapters) > 1 and not others_active and not a.rotate_requested:
+            return  # keep the router online: wait until another WAN is active
+        a.rotate_requested = False
+        a.rotating = True
+        self._set_state(a, DRAINING, now + self.cfg.drain_timeout_sec)
+        self.net.remove_main_default(a.iface, a.slot)
+        self.log.info(f"{a.iface}: MAC rotation started -- draining (no new connections, "
+                      f"up to {self.cfg.drain_timeout_sec}s)")
+
+    def _end_rotation(self, a: Adapter, now: float, success: bool) -> None:
+        a.rotating = False
+        self.last_rotation_end = now
+        if a.mac != a.perm_mac or success:
+            a.last_rot_at = now
+        interval = self._interval()
+        a.next_rot_at = now + interval if interval > 0 else None
+        if success:
+            self.log.info(f"{a.iface}: MAC rotation complete, new MAC {a.mac}, IP {a.lease.ip if a.lease else '?'}")
+
+    # ------------------------------------------------------------ state steps
+    def step(self, a: Adapter, now: float) -> None:
+        handler = {
+            NEW: self._step_new, IDLE: self._step_idle, ASSOCIATING: self._step_associating,
+            DHCP: self._step_dhcp, HEALTHCHECK: self._step_healthcheck, ACTIVE: self._step_active,
+            DEGRADED: self._step_active, DRAINING: self._step_draining,
+            ROTATING: self._step_rotating, ERROR: self._step_error,
+        }.get(a.state)
+        if handler:
+            try:
+                handler(a, now)
+            except Exception as exc:  # one broken adapter must never stop the router
+                self._fail(a, f"unexpected error in state {a.state}: {exc!r}", now)
+
+    def _start_association(self, a: Adapter, now: float) -> None:
+        if not self.wifi.link_up(a.iface):
+            return self._fail(a, "link up failed", now)
+        cfg = self.wifi_cfg
+        if not self.wifi.start_supplicant(a.iface, cfg["ssid"], cfg.get("psk", ""), cfg.get("band", "5ghz")):
+            return self._fail(a, "wpa_supplicant start failed", now)
+        timeout = self.cfg.assoc_timeout(a.driver)
+        self._set_state(a, ASSOCIATING, now + timeout)
+
+    def _apply_new_mac(self, a: Adapter, now: float) -> bool:
+        """Link down -> set random local unicast MAC -> verify. Returns False if the driver refused.
+
+        A refusal is logged and recorded but never leaves the adapter offline: it
+        reconnects with its current MAC (some vendor drivers cannot change MAC).
+        """
+        mac = random_mac()
+        self.wifi.link_down(a.iface)
+        a.mac_randomized = True
+        if not self.wifi.set_mac(a.iface, mac) or not self.wifi.mac_applied(a.iface, mac):
+            a.error_count += 1
+            a.last_error = f"driver {a.driver} rejected MAC change; keeping {self.wifi.mac(a.iface)}"
+            self.log.error(f"{a.iface}: {a.last_error}")
+            return False
+        a.mac = mac
+        return True
+
+    def _step_new(self, a: Adapter, now: float) -> None:
+        self.wifi.release_from_other_managers(a.iface)
+        if not self.wifi_cfg.get("ssid"):
+            self._set_state(a, IDLE)
+            return
+        if self.cfg.randomize_mac_on_start and not a.mac_randomized:
+            if self._apply_new_mac(a, now):
+                self.log.info(f"{a.iface}: randomized MAC {a.mac} before first association")
+        self._start_association(a, now)
+
+    def _step_idle(self, a: Adapter, now: float) -> None:
+        if self.wifi_cfg.get("ssid"):
+            self._set_state(a, NEW)
+
+    def _step_associating(self, a: Adapter, now: float) -> None:
+        st = self.wifi.wpa_state(a.iface)
+        if st == "COMPLETED":
+            if not self.wifi.start_dhcp(a.iface):
+                return self._fail(a, "DHCP client start failed", now)
+            self._set_state(a, DHCP, now + self.cfg.dhcp_timeout_sec)
+        elif now >= a.deadline:
+            self._fail(a, f"association timeout ({self.cfg.assoc_timeout(a.driver)}s, driver {a.driver}, "
+                          f"wpa_state={st})", now)
+
+    def _step_dhcp(self, a: Adapter, now: float) -> None:
+        lease = self.wifi.read_lease(a.iface)
+        if lease and self.wifi.iface_has_ip(a.iface, lease.ip):
+            a.lease = lease
+            if not self.net.sync_wan_routes(a.spec(), main_default=False):
+                return self._fail(a, "route/rule sync failed", now)
+            a.health_fails = 0
+            a.next_health = now
+            self._set_state(a, HEALTHCHECK, now + HEALTHCHECK_WINDOW_SEC)
+            self.log.info(f"{a.iface}: lease {lease.ip}/{lease.prefix} gw {lease.gateway}; table {a.table} synced")
+        elif now >= a.deadline:
+            self._fail(a, f"no DHCP lease within {self.cfg.dhcp_timeout_sec}s", now)
+
+    def _step_healthcheck(self, a: Adapter, now: float) -> None:
+        if now < a.next_health:
+            return
+        a.next_health = now + HEALTHCHECK_RETRY_SEC
+        if self.health(a):
+            self._activate(a, now)
+        else:
+            a.health_fails += 1
+            if now >= a.deadline:
+                self._fail(a, f"health check failed {a.health_fails}x", now)
+
+    def _activate(self, a: Adapter, now: float) -> None:
+        self.net.sync_wan_routes(a.spec(), main_default=True)
+        a.health_fails = 0
+        if not a.last_error.startswith("driver"):
+            a.error_count = 0
+            a.last_error = ""
+        a.next_health = now + self.cfg.health_interval_sec
+        a.next_link_check = now + LINK_CHECK_SEC
+        self._set_state(a, ACTIVE)
+        if a.rotating:
+            self._end_rotation(a, now, success=True)
+        elif a.next_rot_at is None:
+            a.next_rot_at = self._initial_next_rot(a, now)
+        self.log.info(f"{a.iface}: active (mark/table {a.mark}, IP {a.lease.ip})")
+
+    def _step_active(self, a: Adapter, now: float) -> None:
+        if now >= a.next_link_check:
+            a.next_link_check = now + LINK_CHECK_SEC
+            st = self.wifi.wpa_state(a.iface)
+            if st != "COMPLETED":
+                self.log.warning(f"{a.iface}: lost association (wpa_state={st}); reconnecting")
+                self.net.remove_main_default(a.iface, a.slot)
+                self.net.teardown_wan_routes(a.iface, a.slot)
+                self.wifi.stop_dhcp(a.iface)
+                a.lease = None
+                self._set_state(a, ASSOCIATING, now + self.cfg.assoc_timeout(a.driver))
+                return
+            lease = self.wifi.read_lease(a.iface)
+            if lease is None:
+                self.log.warning(f"{a.iface}: DHCP lease lost; waiting for renewal")
+                self.net.remove_main_default(a.iface, a.slot)
+                self.net.teardown_wan_routes(a.iface, a.slot)
+                a.lease = None
+                self._set_state(a, DHCP, now + self.cfg.dhcp_timeout_sec)
+                return
+            old = a.lease
+            if old and (lease.ip, lease.prefix, lease.gateway) != (old.ip, old.prefix, old.gateway):
+                self.log.warning(f"{a.iface}: lease changed {old.ip} -> {lease.ip} (gw {lease.gateway}); resyncing")
+                a.lease = lease
+                self.net.flush_conns(a.mark)
+                if not self.net.sync_wan_routes(a.spec(), main_default=True):
+                    return self._fail(a, "route/rule resync failed", now)
+            else:
+                a.lease = lease
+        if now >= a.next_health:
+            a.next_health = now + self.cfg.health_interval_sec
+            if self.health(a):
+                if a.state == DEGRADED:
+                    self.log.info(f"{a.iface}: recovered, back in balancer")
+                    self._set_state(a, ACTIVE)
+                    self.net.sync_wan_routes(a.spec(), main_default=True)
+                a.health_fails = 0
+            else:
+                a.health_fails += 1
+                if a.state == ACTIVE and a.health_fails >= self.cfg.health_fail_threshold:
+                    self.log.warning(f"{a.iface}: {a.health_fails} failed health checks; removed from balancer")
+                    self.net.remove_main_default(a.iface, a.slot)
+                    a.degraded_since = now
+                    self._set_state(a, DEGRADED)
+        if a.state == DEGRADED and now - a.degraded_since >= DEGRADED_GIVEUP_SEC:
+            self._fail(a, f"unhealthy for {DEGRADED_GIVEUP_SEC}s", now)
+
+    def _step_draining(self, a: Adapter, now: float) -> None:
+        remaining = self.net.conn_count(a.mark)
+        a.active_conns = remaining
+        if remaining > 0 and now < a.deadline:
+            return
+        if remaining:
+            self.log.info(f"{a.iface}: drain timeout, dropping {remaining} remaining connections")
+        self.net.flush_conns(a.mark)
+        self._detach(a)
+        self._set_state(a, ROTATING)
+
+    def _step_rotating(self, a: Adapter, now: float) -> None:
+        old = a.mac
+        if self._apply_new_mac(a, now):
+            self.log.info(f"{a.iface}: MAC {old} -> {a.mac}; re-associating")
+        self._start_association(a, now)
+
+    def _step_error(self, a: Adapter, now: float) -> None:
+        if now >= a.retry_at:
+            self._detach(a)
+            self._set_state(a, NEW)
+
+    # ------------------------------------------------------- balancer & dns
+    def sync_balancer(self) -> None:
+        specs = [a.spec() for a in self.adapters.values()]
+        self.net.apply_ruleset(specs)
+        dns: List[str] = []
+        for a in sorted(self.adapters.values(), key=lambda x: x.slot):
+            if a.state == ACTIVE and a.lease:
+                dns += [d for d in a.lease.dns if d not in dns]
+        self.lan.set_upstream_dns(dns)
+
+    # -------------------------------------------------------------- metrics
+    def refresh_metrics(self, now: float) -> None:
+        if now < self.next_metrics:
+            return
+        self.next_metrics = now + METRICS_SEC
+        for a in self.adapters.values():
+            a.link = self.wifi.link_info(a.iface)
+            st = self.wifi.stats(a.iface)
+            a.rx_bytes, a.tx_bytes = st.get("rx_bytes", 0), st.get("tx_bytes", 0)
+            mac = self.wifi.mac(a.iface)
+            if mac:
+                a.mac = mac
+            if a.state in (ACTIVE, DEGRADED, DRAINING):
+                a.active_conns = self.net.conn_count(a.mark)
+            else:
+                a.active_conns = 0
+
+    def persist(self) -> None:
+        for a in self.adapters.values():
+            row = dict(
+                driver=a.driver, phy=a.phy, perm_mac=a.perm_mac, mac=a.mac,
+                ipv4=a.lease.ip if a.lease else "", gateway=a.lease.gateway if a.lease else "",
+                dns=" ".join(a.lease.dns) if a.lease else "",
+                freq_mhz=a.link.get("freq_mhz"), channel=a.link.get("channel"),
+                signal_dbm=a.link.get("signal_dbm"),
+                state=("rotating:" + a.state) if a.rotating and a.state != ROTATING else a.state,
+                slot=a.slot, mark=a.mark, route_table=a.table, active_conns=a.active_conns,
+                rx_bytes=a.rx_bytes, tx_bytes=a.tx_bytes, last_rot_at=a.last_rot_at,
+                next_rot_at=a.next_rot_at, error_count=a.error_count, last_error=a.last_error,
+                present=1,
+            )
+            key = tuple(sorted(row.items()))
+            if self._persisted.get(a.iface) != key:
+                self.db.upsert_adapter(a.iface, **row)
+                self._persisted[a.iface] = key
+
+    # --------------------------------------------------------- build checks
+    def build_checks(self, now: float, bootstrap: Optional[Bootstrap]) -> None:
+        if now < self.next_build_check:
+            return
+        self.next_build_check = now + BUILD_CHECK_SEC
+        db = self.db
+        jm = db.journal_mode()
+        db.set_build_check("sqlite", "ok" if jm == "wal" else "fail", f"journal_mode={jm}, busy_timeout=5000")
+        db.set_build_check("nftables", "ok" if self.net.table_loaded() else "fail",
+                           f"table ip multiwan {'loaded' if self.net.table_loaded() else 'missing'}")
+        db.set_build_check("ip_rules", "ok" if self.net.has_suppress_rule() else "fail",
+                           "main table (suppress default) rule + per-WAN fwmark/source rules")
+        active = [a for a in self.adapters.values() if a.state == ACTIVE]
+        bad = [a.iface for a in active if not self.net.route_ok(a.spec())]
+        db.set_build_check("routes", "fail" if bad else ("ok" if active else "warn"),
+                           f"missing routes/rules for {bad}" if bad else
+                           f"{len(active)} active WAN table(s)" if active else "no active WAN yet")
+        db.set_build_check("dnsmasq", "ok" if self.lan.running() or self.r.dry_run else "fail",
+                           f"{'running' if self.lan.running() else 'not running'} on {self.cfg.lan_iface}; "
+                           f"{self.lan.lease_count()} LAN lease(s)")
+        db.set_build_check("lan_ip", "ok" if self.lan.has_ip() else "fail",
+                           f"{self.cfg.lan_cidr} on {self.cfg.lan_iface}")
+        web_ok = self.web_proc is not None and self.web_proc.poll() is None
+        db.set_build_check("web_ui", "ok" if web_ok or self.r.dry_run else "fail",
+                           f"http://{self.cfg.lan_ip}:{self.cfg.ui_port}/ (bound to {self.cfg.lan_iface} only)")
+        client = self.wifi.dhcp_client()
+        db.set_build_check("dhcp_client", "ok" if client else "fail", client or "none found")
+        db.set_build_check("wifi_config", "ok" if self.wifi_cfg.get("ssid") else "warn",
+                           f"SSID '{self.wifi_cfg.get('ssid')}'" if self.wifi_cfg.get("ssid")
+                           else "no SSID configured -- set it in the Web UI")
+        db.set_build_check("adapters", "ok" if active else "warn",
+                           f"{len(active)}/{len(self.adapters)} Wi-Fi WAN adapters active")
+        if bootstrap:
+            bootstrap.check_sysctls()
+        db.prune_logs()
+
+    # ---------------------------------------------------------------- web ui
+    def supervise_web_ui(self, now: float) -> None:
+        if self.r.dry_run or (self.web_proc and self.web_proc.poll() is None):
+            return
+        if now < self.web_restart_at or not self.lan.has_ip():
+            return
+        if self.web_proc is not None:
+            self.log.error(f"web UI exited with code {self.web_proc.returncode}; restarting")
+        self.web_restart_at = now + 5
+        self.web_proc = subprocess.Popen(
+            [sys.executable, "-m", "multiwan.web_ui", "--db", self.cfg.db_path,
+             "--bind", self.cfg.lan_ip, "--port", str(self.cfg.ui_port), "--lan-iface", self.cfg.lan_iface],
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        )
+
+    # ------------------------------------------------------------------ loop
+    def tick(self, bootstrap: Optional[Bootstrap] = None) -> None:
+        with self.lock:
+            now = self.clock()
+            self.load_wifi_config()
+            self.hotplug()
+            self.schedule_rotation(now)
+            for a in list(self.adapters.values()):
+                self.step(a, now)
+            self.sync_balancer()
+            self.refresh_metrics(now)
+            self.persist()
+            self.lan.ensure_dnsmasq()
+            self.supervise_web_ui(now)
+            self.build_checks(now, bootstrap)
+
+    def shutdown(self, teardown: bool = True) -> None:
+        with self.lock:
+            if self.web_proc and self.web_proc.poll() is None:
+                self.web_proc.terminate()
+            self.lan.stop()
+            if teardown:
+                for a in self.adapters.values():
+                    self.wifi.teardown(a.iface)
+                self.net.teardown_all([(a.iface, a.slot) for a in self.adapters.values()])
+            self.db.mark_all_adapters_absent()
+            self.log.info("daemon stopped" + (" (network torn down)" if teardown else ""))
+
+
+def _single_instance(run_dir: str):
+    os.makedirs(run_dir, mode=0o755, exist_ok=True)
+    fh = open(os.path.join(run_dir, "multiwan.lock"), "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit("another multiwan daemon is already running")
+    fh.write(str(os.getpid()))
+    fh.flush()
+    return fh
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="MultiWAN router daemon")
+    ap.add_argument("--config", default=None, help="path to multiwan.json")
+    ap.add_argument("--dry-run", action="store_true", help="log commands instead of executing them")
+    ap.add_argument("--no-teardown", action="store_true", help="leave network state in place on exit")
+    ap.add_argument("--log-level", default="INFO")
+    args = ap.parse_args(argv)
+    logging.basicConfig(level=args.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+    cfg = load_config(args.config)
+    if args.dry_run:
+        base = os.path.join(os.environ.get("TMPDIR", "/tmp"), "multiwan-dry")
+        cfg.run_dir, cfg.state_dir = os.path.join(base, "run"), os.path.join(base, "state")
+        cfg.db_path = os.path.join(cfg.state_dir, "multiwan.db")
+    elif os.geteuid() != 0:
+        print("multiwan daemon must run as root (or use --dry-run)", file=sys.stderr)
+        return 1
+
+    _lock_handle = _single_instance(cfg.run_dir)  # held open for the process lifetime
+    os.makedirs(cfg.state_dir, exist_ok=True)
+    db = Database(cfg.db_path)
+    db.init_schema()
+    db.mark_all_adapters_absent()
+    log = DbLogger(db, "daemon")
+    runner = Runner(dry_run=args.dry_run)
+    log.info(f"multiwan daemon starting (LAN {cfg.lan_iface} {cfg.lan_cidr}{', dry-run' if args.dry_run else ''})")
+
+    boot = Bootstrap(db, runner, DbLogger(db, "bootstrap"), auto_install=cfg.auto_install)
+    boot.run()
+
+    lan = LanManager(cfg, runner, DbLogger(db, "lan"))
+    lan.configure_interface()
+    net = NetEngine(runner, cfg.lan_iface, cfg.lan_cidr, DbLogger(db, "net"))
+    net.ensure_base_rules()
+    net.apply_ruleset([], force=True)  # firewall + privacy filter before any WAN comes up
+    wifi = WifiManager(cfg, runner, DbLogger(db, "wifi"))
+    router = Router(cfg, db, runner, wifi, net, lan, log)
+
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    while not stop.is_set():
+        started = time.monotonic()
+        try:
+            router.tick(boot)
+        except Exception as exc:
+            log.error(f"main loop error: {exc!r}")
+        stop.wait(max(0.05, cfg.tick_sec - (time.monotonic() - started)))
+    router.shutdown(teardown=not args.no_teardown)
+    _lock_handle.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

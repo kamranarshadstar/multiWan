@@ -1,0 +1,12 @@
+{
+  "lan_iface": "eth0",
+  "lan_cidr": "10.50.0.1/24",
+  "ui_port": 8080,
+  "fallback_dns": ["1.1.1.1", "9.9.9.9"],
+  "exclude_ifaces": [],
+  "randomize_mac_on_start": true,
+  "dhcp_client": "auto",
+  "health_targets": ["1.1.1.1:443", "9.9.9.9:443"],
+  "drain_timeout_sec": 120,
+  "auto_install": true
+}

@@ -1,0 +1,12 @@
+[project]
+name = "multiwan"
+version = "0.1.0"
+description = "IPv4-only Linux router: per-connection load balancing across multiple Wi-Fi WAN adapters, Ethernet LAN with dnsmasq, Ethernet-only Web UI"
+requires-python = ">=3.8"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

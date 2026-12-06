@@ -1,0 +1,147 @@
+import http.client
+import json
+import threading
+
+import pytest
+
+from multiwan.bootstrap import SYSCTLS, Bootstrap, detect_pkg_manager
+from multiwan.config import Config
+from multiwan.db import Database
+from multiwan.lan_manager import build_dnsmasq_conf
+from multiwan.web_ui import check_bind_address, make_server
+from tests.fakes import FakeRunner, NullLog
+
+
+@pytest.fixture
+def db(tmp_path):
+    d = Database(str(tmp_path / "x.db"))
+    d.init_schema()
+    return d
+
+
+def test_db_pragmas(db):
+    c = db.conn()
+    assert c.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert c.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+    assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    assert c.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL
+
+
+def test_wifi_config_validation_and_keep_password(db):
+    db.set_wifi_config("Net", "password123", "5ghz", 86400, 900)
+    db.set_wifi_config("Net2", None, "any", 3600, 60)
+    cfg = db.get_wifi_config()
+    assert (cfg["ssid"], cfg["psk"], cfg["band"]) == ("Net2", "password123", "any")
+    for bad in [("x" * 33, "password1", "5ghz", 86400, 0), ("n", "short", "5ghz", 86400, 0),
+                ("n", "password1", "6ghz", 86400, 0), ("n", "password1", "5ghz", 30, 0)]:
+        with pytest.raises(ValueError):
+            db.set_wifi_config(*bad)
+
+
+def test_concurrent_writers(tmp_path):
+    path = str(tmp_path / "c.db")
+    Database(path).init_schema()
+    errors = []
+
+    def worker(n):
+        d = Database(path)
+        try:
+            for i in range(50):
+                d.log("info", f"w{n}", f"msg {i}")
+                d.upsert_adapter(f"wlan{n}", state="active", rx_bytes=i)
+        except Exception as e:  # pragma: no cover
+            errors.append(e)
+
+    ts = [threading.Thread(target=worker, args=(n,)) for n in range(4)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert not errors
+    assert len(Database(path).recent_logs(1000)) == 200
+
+
+def test_bind_address_guard():
+    with pytest.raises(ValueError):
+        check_bind_address("0.0.0.0", "eth0", ["10.50.0.1"])
+    with pytest.raises(ValueError):
+        check_bind_address("10.50.0.1", "wlan0", ["10.50.0.1"])
+    with pytest.raises(ValueError):
+        check_bind_address("192.168.1.20", "eth0", ["10.50.0.1"])
+    check_bind_address("10.50.0.1", "eth0", ["10.50.0.1"])
+
+
+@pytest.fixture
+def server(db):
+    srv = make_server(db, "127.0.0.1", 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield srv
+    srv.shutdown()
+
+
+def _req(srv, method, path, body=None, headers=None):
+    c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+    c.request(method, path, body=json.dumps(body) if body is not None else None, headers=headers or {})
+    r = c.getresponse()
+    data = r.read()
+    return r.status, data
+
+
+def test_web_ui_status_never_leaks_password(db, server):
+    db.set_wifi_config("Net", "topsecretpw", "5ghz", 86400, 900)
+    db.upsert_adapter("wlan0", state="active", ipv4="192.168.1.20", slot=1)
+    st, data = _req(server, "GET", "/api/status")
+    assert st == 200 and b"topsecretpw" not in data
+    js = json.loads(data)
+    assert js["wifi_config"]["psk_set"] is True and js["adapters"][0]["iface"] == "wlan0"
+    st, html = _req(server, "GET", "/")
+    assert st == 200 and b"MultiWAN Router" in html
+
+
+def test_web_ui_post_requires_same_origin(db, server):
+    body = {"ssid": "X", "psk": "password99", "band": "5ghz", "rotation_interval_sec": 86400, "stagger_sec": 600}
+    st, _ = _req(server, "POST", "/api/wifi", body, {"Content-Type": "application/json"})
+    assert st == 403
+    hdr = {"Content-Type": "application/json", "X-Requested-With": "multiwan"}
+    st, _ = _req(server, "POST", "/api/wifi", body, dict(hdr, Origin="http://evil.example"))
+    assert st == 403
+    st, _ = _req(server, "POST", "/api/wifi", body, hdr)
+    assert st == 200 and db.get_wifi_config()["ssid"] == "X"
+    st, data = _req(server, "POST", "/api/wifi", dict(body, psk="bad"), hdr)
+    assert st == 400
+    db.upsert_adapter("wlan0", state="active")
+    st, _ = _req(server, "POST", "/api/adapters/wlan0/rotate", {}, hdr)
+    assert st == 200 and db.take_rotation_requests() == ["wlan0"]
+    st, _ = _req(server, "POST", "/api/adapters/nope0/rotate", {}, hdr)
+    assert st == 404
+
+
+def test_dnsmasq_conf_scoped_to_lan():
+    cfg = Config()
+    conf = build_dnsmasq_conf(cfg, "/run/s", "/var/l")
+    assert "interface=eth0\nbind-interfaces\nlisten-address=10.50.0.1" in conf
+    assert "dhcp-range=10.50.0.100,10.50.0.250,255.255.255.0,12h" in conf
+    assert "dhcp-option=option:router,10.50.0.1" in conf
+
+
+def test_config_rejects_wifi_lan():
+    with pytest.raises(ValueError):
+        Config(lan_iface="wlan0").validate()
+
+
+def test_sysctls_and_missing_packages(tmp_path, db):
+    proc = tmp_path / "proc"
+    for k, _ in SYSCTLS:
+        p = proc.joinpath(*k.split("."))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("0")
+    r = FakeRunner(which={"apt-get", "ip", "nft", "iw"})
+    b = Bootstrap(db, r, NullLog(), auto_install=False, proc_sys=str(proc),
+                  sysctl_file=str(tmp_path / "99-multiwan.conf"))
+    assert detect_pkg_manager(r) == "apt"
+    res = b.ensure_packages()
+    assert res["iproute2"] and not res["dnsmasq"]
+    checks = {c["check_key"]: c for c in db.list_build_checks()}
+    assert checks["pkg:dnsmasq"]["status"] == "fail" and "dnsmasq-base" in checks["pkg:dnsmasq"]["detail"]
+    assert b.apply_sysctls() and b.check_sysctls()
+    assert (proc / "net/ipv4/ip_forward").read_text() == "1"
+    assert "net.ipv4.conf.all.rp_filter = 2" in (tmp_path / "99-multiwan.conf").read_text()

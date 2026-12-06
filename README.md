@@ -1,0 +1,142 @@
+# MultiWAN
+
+An IPv4-only Linux router that load-balances LAN traffic, one connection at a time,
+across several **Wi-Fi client adapters** (mixed vendors are fine). Each adapter joins the
+same upstream access point as a separate client. The LAN is served on **Ethernet
+(`eth0`)** by dnsmasq, and a small **Web UI is reachable from the Ethernet LAN only**.
+
+The full design spec is in [`ROUTER_HANDOFF.md`](ROUTER_HANDOFF.md).
+
+```
+ [upstream Wi-Fi AP]
+   │      │      │
+ wlan0  wlan1  wlanN    each: own MAC, own DHCP lease, own routing table (100·slot), own NAT
+   └──────┴──┬───┘
+   nftables: ct state new → numgen inc mod N → ct mark → fwmark → ip rule → table
+             │
+           eth0  10.50.0.1/24 · dnsmasq DHCP+DNS · Web UI http://10.50.0.1:8080
+```
+
+## Features
+
+- **Per-connection round robin.** Only `ct state new` packets choose a WAN. The choice
+  is stored in `ct mark` and copied to `meta mark` for every later packet, so a
+  connection stays on its adapter.
+- **Policy routing.** Each adapter in slot *n* gets mark and routing table `100·n`, plus an
+  `fwmark` rule and a `from <wan-ip>` rule. A `lookup main suppress_prefixlength 0` rule
+  keeps LAN and connected routes working. NAT uses one `masquerade` rule per WAN.
+- **Privacy filter on `wlan*`.** Drops broadcast and multicast, including each WAN's subnet
+  broadcast. Allows only TCP, UDP and essential ICMP (PMTUD, errors, health pings).
+  Drops unsolicited inbound traffic, so the router cannot be managed from the WAN side.
+  IPv6 is disabled system-wide.
+- **Staggered MAC rotation, daily by default.** Only one adapter is offline at a time, in this order:
+  drain (taken out of the balancer, waits for its connections up to `drain_timeout_sec`)
+  → link down → random *locally administered unicast* MAC → link up → associate → DHCP
+  → routes, rules and nftables updated → health check → back in the balancer.
+  Rotation is deferred while no other WAN is active.
+- **Hotplug.** Adapters are discovered from sysfs. Adding or removing one updates
+  routing, NAT and the balancer automatically. Extra virtual interfaces on the same
+  radio are ignored.
+- **Mixed vendors.** Interface names, gateways and drivers are never hard-coded.
+  Association timeouts are set per driver (`driver_assoc_timeouts`). Every wait polls
+  state against a deadline; there are no fixed sleeps. If a driver refuses MAC changes,
+  the failure is logged and the adapter still connects.
+- **Self-healing.** Health checks open TCP connections from each WAN's own source IP.
+  After repeated failures an adapter is marked degraded and taken out of the balancer.
+  Errors are retried with exponential backoff. A changed DHCP lease is re-synced
+  automatically.
+- **Bootstrap.** Detects the OS and package manager (apt, dnf, yum, pacman, zypper, apk),
+  installs missing dependencies, applies and persists sysctls, and stops the distro's own
+  `dnsmasq` service. It also warns about competing Wi-Fi managers and marks the interfaces
+  unmanaged in NetworkManager. Missing packages appear in the Web UI.
+- **SQLite** with WAL, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000` and
+  `BEGIN IMMEDIATE` for writes. The daemon and the Web UI run as separate processes.
+- **Web UI** (Python standard library only). Shows a card per adapter (state, MAC,
+  IP/gateway, channel/frequency, signal, mark/table, connections, traffic, last/next
+  rotation, errors) with a *Rotate MAC now* button. It also shows the build-health
+  checks, the logs (filterable), and the SSID, password, band and rotation settings. The
+  password is never sent back to the browser. POST requests are protected against CSRF.
+
+## Requirements
+
+- Linux with nftables support, Python ≥ 3.8 (no pip packages needed at runtime)
+- Installed automatically when missing: `iproute2`, `nftables`, `conntrack`, `iw`,
+  `dnsmasq`, `wpa_supplicant`, and a DHCP client (`udhcpc` preferred, then `dhclient`,
+  then `dhcpcd`)
+- An Ethernet port for the LAN and one or more Wi-Fi adapters with separate radios
+
+## Install
+
+```bash
+sudo ./install.sh
+```
+
+Edit `/etc/multiwan/multiwan.json` if your LAN port isn't `eth0` or you want another
+subnet, then `sudo systemctl restart multiwan`. Connect a computer to the Ethernet port.
+It gets an address in 10.50.0.100–250. Open **http://10.50.0.1:8080/** and enter the
+upstream SSID and password.
+
+Run it in the foreground, for example while debugging:
+
+```bash
+sudo PYTHONPATH=/opt/multiwan python3 -m multiwan.daemon --config /etc/multiwan/multiwan.json --log-level DEBUG
+```
+
+`--dry-run` records the commands instead of running them, so you can try it without root.
+`--no-teardown` leaves routes and firewall rules in place when the daemon exits.
+
+## Configuration (`/etc/multiwan/multiwan.json`)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `lan_iface` | `eth0` | Ethernet LAN interface (must not be Wi-Fi) |
+| `lan_cidr` | `10.50.0.1/24` | Router LAN address and prefix |
+| `dhcp_range` | derived (`.100`–`.250`) | `"start,end"` override |
+| `ui_port` | `8080` | Web UI port (always bound to the LAN IP only) |
+| `fallback_dns` | `1.1.1.1, 9.9.9.9` | Upstream DNS used until a WAN lease provides some |
+| `exclude_ifaces` | `[]` | Wi-Fi interfaces to leave alone |
+| `randomize_mac_on_start` | `true` | Random MAC before the first association |
+| `dhcp_client` | `auto` | `udhcpc` / `dhclient` / `dhcpcd` |
+| `health_targets` | `1.1.1.1:443, 9.9.9.9:443` | TCP health probe targets |
+| `drain_timeout_sec` | `120` | Longest wait for connections to finish before a MAC rotation |
+| `driver_assoc_timeouts` | per driver | Association timeout per kernel driver (seconds) |
+| `auto_install` | `true` | Install missing packages automatically |
+
+The Web UI stores the SSID, password, band (`5ghz` / `2.4ghz` / `any`), rotation interval
+(default 86400 s, 0 disables it) and stagger (default 900 s) in SQLite.
+
+## Layout
+
+| Module | Role |
+|---|---|
+| `multiwan/db.py` | SQLite schema, WAL setup, write helpers, logs, build checks |
+| `multiwan/bootstrap.py` | OS and package-manager detection, installs, sysctls, conflict checks |
+| `multiwan/lan_manager.py` | eth0 static IP and supervised dnsmasq bound to eth0 |
+| `multiwan/wifi_manager.py` | Discovery, wpa_supplicant, MAC changes, DHCP, `iw` metrics |
+| `multiwan/dhcp_hook.sh` | DHCP client hook: sets the address only and writes the lease file; no routes |
+| `multiwan/net_engine.py` | nftables ruleset (atomic `nft -f`), routing tables, `ip rule`, conntrack |
+| `multiwan/daemon.py` | Lock-guarded loop and per-adapter state machine |
+| `multiwan/web_ui.py` | Ethernet-only dashboard and JSON API |
+
+## Tests
+
+```bash
+python3 -m pytest -q
+```
+
+The tests cover the database settings and concurrent writers, the generated nftables
+ruleset (checked with `nft -c` when it is available), routing batches, MAC generation, the
+DHCP hook, sysfs discovery, and the daemon state machine with simulated radios: bring-up,
+staggered rotation with one adapter offline at most, draining, hotplug, timeouts and
+backoff, health degradation, lease changes and settings pushes. They also cover the Web
+UI's bind guard, CSRF protection and password masking.
+
+## Notes and limits
+
+- Hardware-dependent behaviour (real association, DHCP, driver MAC support) can only be
+  checked on the router itself. Look at the *Router build health* panel after the first start.
+- The Web UI has no login. It is reachable only from the Ethernet LAN, so anyone on that
+  LAN can change the Wi-Fi settings.
+- The router's own traffic (such as dnsmasq's upstream DNS queries) uses default routes in
+  the main table, ordered by slot (metric `100 + slot`). Only forwarded LAN connections
+  are round-robined.

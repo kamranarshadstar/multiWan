@@ -1,0 +1,186 @@
+import pytest
+
+from multiwan.config import Config
+from multiwan.daemon import ACTIVE, DRAINING, Router
+from multiwan.db import Database
+from tests.fakes import Clock, FakeLan, FakeNet, FakeRunner, FakeWifi, NullLog
+
+
+@pytest.fixture
+def env(tmp_path):
+    def make(ifaces=("wlan0", "wlan1"), ssid="Upstream", interval=86400, stagger=900, **kw):
+        cfg = Config(db_path=str(tmp_path / "t.db"), run_dir=str(tmp_path / "run"),
+                     state_dir=str(tmp_path), drain_timeout_sec=60, **kw)
+        db = Database(cfg.db_path)
+        db.init_schema()
+        db.set_wifi_config(ssid, "supersecret", "5ghz", interval, stagger)
+        clock = Clock()
+        wifi, net, lan = FakeWifi(list(ifaces)), FakeNet(), FakeLan()
+        health = {"ok": True}
+        r = Router(cfg, db, FakeRunner(), wifi, net, lan, NullLog(), clock=clock,
+                   health=lambda a: health["ok"])
+        r.web_proc = None
+        r.supervise_web_ui = lambda now: None
+        return r, db, clock, wifi, net, lan, health
+    return make
+
+
+def run(r, clock, n, step=1.0):
+    for _ in range(n):
+        r.tick()
+        clock.advance(step)
+
+
+def test_adapters_come_up_and_balance_per_connection(env):
+    r, db, clock, wifi, net, lan, _ = env()
+    run(r, clock, 6)
+    assert {a.state for a in r.adapters.values()} == {ACTIVE}
+    assert sorted(net.balanced()) == ["wlan0", "wlan1"]
+    # distinct tables/marks 100*slot
+    assert sorted(a.table for a in r.adapters.values()) == [100, 200]
+    assert net.routes[100][0] in ("wlan0", "wlan1")
+    assert lan.dns == ["192.168.1.1"]
+    # MAC randomized before first association, valid local unicast
+    for a in r.adapters.values():
+        b0 = int(a.mac[:2], 16)
+        assert b0 & 2 and not b0 & 1 and a.mac != a.perm_mac
+    rows = {row["iface"]: row for row in db.list_adapters()}
+    assert rows["wlan0"]["state"] == "active" and rows["wlan0"]["ipv4"]
+
+
+def test_no_ssid_stays_idle(env):
+    r, db, clock, wifi, *_ = env(ssid="")
+    run(r, clock, 3)
+    assert {a.state for a in r.adapters.values()} == {"idle"}
+    assert not wifi.sup
+    db.set_wifi_config("Net", "password1", "5ghz", 86400, 900)
+    run(r, clock, 6)
+    assert {a.state for a in r.adapters.values()} == {ACTIVE}
+
+
+def test_rotation_is_staggered_one_at_a_time(env):
+    r, db, clock, wifi, net, _, _ = env(ifaces=("wlan0", "wlan1", "wlan2", "wlan3"),
+                                        interval=600, stagger=120)
+    run(r, clock, 6)
+    assert all(a.state == ACTIVE for a in r.adapters.values())
+    first_macs = {i: a.mac for i, a in r.adapters.items()}
+    max_concurrent = 0
+    offline_max = 0
+    for _ in range(3000):
+        r.tick()
+        rotating = [a for a in r.adapters.values() if a.rotating]
+        max_concurrent = max(max_concurrent, len(rotating))
+        offline_max = max(offline_max, sum(a.state != ACTIVE for a in r.adapters.values()))
+        clock.advance(1)
+    assert max_concurrent == 1
+    assert offline_max == 1
+    assert all(a.mac != first_macs[i] for i, a in r.adapters.items())
+    assert all(a.last_rot_at for a in r.adapters.values())
+    # MAC changes only happen while link is down (asserted in FakeWifi.set_mac)
+    assert any(c[0] == "set_mac" for c in wifi.calls)
+
+
+def test_drain_waits_for_connections_then_flushes(env):
+    r, db, clock, wifi, net, *_ = env(interval=0)
+    run(r, clock, 6)
+    a = r.adapters["wlan0"]
+    net.conns[a.mark] = 5
+    db.request_rotation("wlan0")
+    run(r, clock, 2)
+    assert a.state == DRAINING and a.rotating
+    assert "wlan0" not in net.balanced() and "wlan1" in net.balanced()
+    run(r, clock, 10)
+    assert a.state == DRAINING  # still has connections
+    net.conns[a.mark] = 0
+    run(r, clock, 8)
+    assert a.state == ACTIVE and not a.rotating
+    assert a.mark in net.flushed
+
+
+def test_drain_timeout_forces_rotation(env):
+    r, db, clock, wifi, net, *_ = env(interval=0)
+    run(r, clock, 6)
+    a = r.adapters["wlan1"]
+    net.conns[a.mark] = 3
+    db.request_rotation("wlan1")
+    run(r, clock, 70)
+    assert a.state == ACTIVE and a.last_rot_at
+
+
+def test_hotplug_remove_and_add(env):
+    r, db, clock, wifi, net, *_ = env()
+    run(r, clock, 6)
+    wifi.ifaces.remove("wlan0")
+    run(r, clock, 2)
+    assert "wlan0" not in r.adapters
+    assert net.balanced() == ["wlan1"]
+    row = [x for x in db.list_adapters() if x["iface"] == "wlan0"][0]
+    assert row["present"] == 0 and row["state"] == "removed"
+    wifi.ifaces.append("wlan2")
+    wifi.macs["wlan2"] = "00:11:22:33:44:99"
+    run(r, clock, 6)
+    assert r.adapters["wlan2"].state == ACTIVE
+    assert r.adapters["wlan2"].slot == 1  # freed slot reused
+
+
+def test_association_timeout_backoff_and_recovery(env):
+    r, db, clock, wifi, net, *_ = env()
+    wifi.never_associate.add("wlan1")
+    run(r, clock, 70)  # rtl88xxau timeout is 60s
+    a = r.adapters["wlan1"]
+    assert a.error_count >= 1 and "association timeout" in a.last_error
+    assert net.balanced() == ["wlan0"]
+    wifi.never_associate.clear()
+    run(r, clock, 200)
+    assert a.state == ACTIVE and a.error_count == 0
+
+
+def test_health_degrade_and_recover(env):
+    r, db, clock, wifi, net, lan, health = env(health_interval_sec=10, health_fail_threshold=2)
+    run(r, clock, 6)
+    health["ok"] = False
+    run(r, clock, 30)
+    assert all(a.state == "degraded" for a in r.adapters.values())
+    assert net.balanced() == []
+    health["ok"] = True
+    run(r, clock, 15)
+    assert all(a.state == ACTIVE for a in r.adapters.values())
+
+
+def test_lease_change_resyncs_routes(env):
+    r, db, clock, wifi, net, *_ = env()
+    run(r, clock, 6)
+    from multiwan.wifi_manager import Lease
+    wifi.leases["wlan0"] = Lease("192.168.1.77", 24, "192.168.1.1", [], 0)
+    run(r, clock, 7)
+    tbl = r.adapters["wlan0"].table
+    assert net.routes[tbl][1] == "192.168.1.77"
+    assert r.adapters["wlan0"].mark in net.flushed
+
+
+def test_wifi_config_push(env):
+    r, db, clock, wifi, *_ = env()
+    run(r, clock, 6)
+    clock.advance(1)
+    db.set_wifi_config("NewNet", None, "any", 86400, 900)
+    run(r, clock, 8)
+    assert wifi.conf["wlan0"] == ("NewNet", "supersecret", "any")
+    assert all(a.state == ACTIVE for a in r.adapters.values())
+
+
+def test_mac_rejected_by_driver_still_connects(env):
+    r, db, clock, wifi, *_ = env()
+    wifi.reject_mac.add("wlan0")
+    run(r, clock, 6)
+    a = r.adapters["wlan0"]
+    assert a.state == ACTIVE and a.mac == a.perm_mac
+    assert "rejected MAC change" in a.last_error
+    assert r.adapters["wlan1"].state == ACTIVE
+
+
+def test_single_adapter_still_rotates(env):
+    r, db, clock, wifi, *_ = env(ifaces=("wlan0",), interval=600, stagger=0)
+    run(r, clock, 6)
+    mac = r.adapters["wlan0"].mac
+    run(r, clock, 700)
+    assert r.adapters["wlan0"].mac != mac
