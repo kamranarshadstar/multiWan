@@ -8,7 +8,9 @@ import subprocess
 import time
 from typing import List, Optional
 
-from .config import Config, valid_iface
+import ipaddress
+
+from .config import DEFAULT_LAN_CIDR, Config, valid_iface
 from .util import Runner, read_file, write_file
 
 VIRTUAL_PREFIXES = ("lo", "wl", "veth", "docker", "br-", "virbr", "vnet", "tun", "tap", "wg",
@@ -71,6 +73,59 @@ def detect_lan_iface(cfg: Config, runner: Runner, log=None, carrier_wait: float 
     return choice
 
 
+def parse_ipv4_addrs(ip_o_output: str) -> List[tuple]:
+    """Parse `ip -4 -o addr show` into [(cidr, is_dynamic)]."""
+    out = []
+    for line in ip_o_output.splitlines():
+        toks = line.split()
+        if "inet" in toks:
+            cidr = toks[toks.index("inet") + 1]
+            out.append((cidr, "dynamic" in toks))
+    return out
+
+
+def choose_lan_cidr(cfg: Config, runner: Runner, log=None) -> tuple:
+    """Pick the LAN address for lan_cidr="auto". Returns (cidr, source).
+
+    1. the address chosen on an earlier start (stable across reboots);
+    2. a static IPv4 address already configured on the LAN port (keep the user's setup);
+    3. DEFAULT_LAN_CIDR (192.168.50.254/24).
+    An address handed out by another DHCP server on the LAN ("dynamic") is NOT adopted:
+    running a second DHCP server on that network would conflict.
+    """
+    saved = read_file(os.path.join(cfg.state_dir, "lan_cidr"))
+    if saved and _usable_cidr(saved):
+        return saved, "remembered from first start"
+    if not runner.dry_run:
+        res = runner.run(["ip", "-4", "-o", "addr", "show", "dev", cfg.lan_iface])
+        addrs = parse_ipv4_addrs(res.out) if res.ok else []
+        static = [c for c, dyn in addrs if not dyn and _usable_cidr(c)]
+        if static:
+            return static[0], "existing address on the port"
+        dynamic = [c for c, dyn in addrs if dyn]
+        if dynamic and log:
+            log.warning(f"{cfg.lan_iface} got {dynamic[0]} from another DHCP server on the LAN; "
+                        f"not reusing it (two DHCP servers would conflict) -- using {DEFAULT_LAN_CIDR}. "
+                        "Turn off DHCP on the other device.")
+    return DEFAULT_LAN_CIDR, "default"
+
+
+def _usable_cidr(cidr: str) -> bool:
+    try:
+        i = ipaddress.ip_interface(cidr)
+    except ValueError:
+        return False
+    return (i.version == 4 and 16 <= i.network.prefixlen <= 30 and not i.ip.is_link_local
+            and not i.ip.is_loopback and i.ip not in (i.network.network_address, i.network.broadcast_address))
+
+
+def remember_lan_cidr(cfg: Config, cidr: str) -> None:
+    try:
+        write_file(os.path.join(cfg.state_dir, "lan_cidr"), cidr + "\n")
+    except OSError:
+        pass
+
+
 def remember_lan_iface(cfg: Config, name: str) -> None:
     try:
         write_file(os.path.join(cfg.state_dir, "lan_iface"), name + "\n")
@@ -79,8 +134,8 @@ def remember_lan_iface(cfg: Config, name: str) -> None:
 
 
 def build_dnsmasq_conf(cfg: Config, servers_file: str, leases_file: str) -> str:
-    start, end = cfg.effective_dhcp_range()
     mask = str(cfg.lan_network.netmask)
+    ranges = [f"dhcp-range={a},{b},{mask},{cfg.dhcp_lease_time}" for a, b in cfg.effective_dhcp_ranges()]
     return "\n".join([
         "# Managed by multiwan -- scoped to the LAN interface only",
         f"interface={cfg.lan_iface}",
@@ -94,7 +149,7 @@ def build_dnsmasq_conf(cfg: Config, servers_file: str, leases_file: str) -> str:
         "stop-dns-rebind",
         "rebind-localhost-ok",
         "cache-size=1000",
-        f"dhcp-range={start},{end},{mask},{cfg.dhcp_lease_time}",
+        *ranges,
         f"dhcp-option=option:router,{cfg.lan_ip}",
         f"dhcp-option=option:dns-server,{cfg.lan_ip}",
         "dhcp-authoritative",

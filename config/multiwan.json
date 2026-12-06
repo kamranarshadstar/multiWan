@@ -1,6 +1,6 @@
 {
   "lan_iface": "auto",
-  "lan_cidr": "10.50.0.1/24",
+  "lan_cidr": "auto",
   "ui_port": 8080,
   "fallback_dns": ["1.1.1.1", "9.9.9.9"],
   "exclude_ifaces": [],

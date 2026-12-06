@@ -73,7 +73,7 @@ def test_nm_unmanaged_file_accumulates(tmp_path):
 
 def test_lan_port_vanishing_triggers_restart_to_switch(tmp_path):
     s = laptop_sysfs(tmp_path)
-    cfg = Config(sysfs_net=str(s), lan_iface="enx00e04c680001", db_path=str(tmp_path / "d.db"),
+    cfg = Config(sysfs_net=str(s), lan_iface="enx00e04c680001", lan_cidr="192.168.50.254/24", db_path=str(tmp_path / "d.db"),
                  run_dir=str(tmp_path / "run"), state_dir=str(tmp_path))
     db = Database(cfg.db_path)
     db.init_schema()
@@ -87,3 +87,65 @@ def test_lan_port_vanishing_triggers_restart_to_switch(tmp_path):
         clock.advance(5)
         r.check_lan(clock())
     assert r.restart_requested
+
+
+class IpRunner(FakeRunner):
+    def __init__(self, out):
+        super().__init__()
+        self.out = out
+
+    def run(self, args, input=None, timeout=30):
+        from multiwan.util import CmdResult
+        return CmdResult(0, self.out, "")
+
+
+STATIC = "2: enp3s0    inet 192.168.1.1/24 brd 192.168.1.255 scope global noprefixroute enp3s0\\       valid_lft forever preferred_lft forever\n"
+DYNAMIC = "2: enp3s0    inet 10.0.0.57/24 brd 10.0.0.255 scope global dynamic noprefixroute enp3s0\\       valid_lft 86000sec preferred_lft 86000sec\n"
+LINKLOCAL = "2: enp3s0    inet 169.254.10.2/16 brd 169.254.255.255 scope link enp3s0\n"
+
+
+def _cfg(tmp_path):
+    return Config(lan_iface="enp3s0", state_dir=str(tmp_path / "st"))
+
+
+def test_lan_cidr_default(tmp_path):
+    from multiwan.lan_manager import choose_lan_cidr
+    assert choose_lan_cidr(_cfg(tmp_path), IpRunner("")) == ("192.168.50.254/24", "default")
+    assert choose_lan_cidr(_cfg(tmp_path), IpRunner(LINKLOCAL))[0] == "192.168.50.254/24"
+
+
+def test_lan_cidr_keeps_existing_static_and_remembers(tmp_path):
+    from multiwan.lan_manager import choose_lan_cidr, remember_lan_cidr
+    cfg = _cfg(tmp_path)
+    cidr, src = choose_lan_cidr(cfg, IpRunner(STATIC))
+    assert (cidr, src) == ("192.168.1.1/24", "existing address on the port")
+    remember_lan_cidr(cfg, cidr)
+    # after reboot the port has no address any more -- the remembered one is used
+    assert choose_lan_cidr(cfg, IpRunner(""))[0] == "192.168.1.1/24"
+
+
+def test_lan_cidr_ignores_address_from_other_dhcp_server(tmp_path):
+    from multiwan.lan_manager import choose_lan_cidr
+    log = NullLog()
+    assert choose_lan_cidr(_cfg(tmp_path), IpRunner(DYNAMIC), log)[0] == "192.168.50.254/24"
+    assert any("another DHCP server" in m for _, m in log.lines)
+
+
+def test_upstream_overlapping_lan_is_reported(tmp_path):
+    from multiwan.wifi_manager import Lease
+    cfg = Config(lan_cidr="192.168.1.1/24", db_path=str(tmp_path / "d.db"), run_dir=str(tmp_path / "r"),
+                 state_dir=str(tmp_path))
+    db = Database(cfg.db_path)
+    db.init_schema()
+    db.set_wifi_config("Net", "password1", "5ghz", 86400, 900)
+    clock = Clock()
+    wifi = FakeWifi(["wlan0"])
+    r = Router(cfg, db, FakeRunner(), wifi, FakeNet(), FakeLan(), NullLog(), clock=clock, health=lambda a: True)
+    r.supervise_web_ui = lambda now: None
+    wifi.leases["wlan0"] = Lease("192.168.1.20", 24, "192.168.1.1", [], 0)
+    for _ in range(5):
+        r.tick()
+        clock.advance(1)
+    assert "overlaps LAN" in r.adapters["wlan0"].last_error
+    checks = {c["check_key"]: c for c in db.list_build_checks()}
+    assert checks["lan_wan_overlap"]["status"] == "fail"

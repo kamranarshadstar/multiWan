@@ -116,11 +116,14 @@ def test_web_ui_post_requires_same_origin(db, server):
 
 
 def test_dnsmasq_conf_scoped_to_lan():
-    cfg = Config(lan_iface="eth0")
+    cfg = Config(lan_iface="eth0", lan_cidr="192.168.50.254/24")
     conf = build_dnsmasq_conf(cfg, "/run/s", "/var/l")
-    assert "interface=eth0\nbind-interfaces\nlisten-address=10.50.0.1" in conf
-    assert "dhcp-range=10.50.0.100,10.50.0.250,255.255.255.0,12h" in conf
-    assert "dhcp-option=option:router,10.50.0.1" in conf
+    assert "interface=eth0\nbind-interfaces\nlisten-address=192.168.50.254" in conf
+    assert "dhcp-range=192.168.50.100,192.168.50.250,255.255.255.0,12h" in conf
+    assert "dhcp-option=option:router,192.168.50.254" in conf
+    # router address inside the pool is carved out
+    cfg2 = Config(lan_iface="eth0", lan_cidr="192.168.1.150/24")
+    assert cfg2.effective_dhcp_ranges() == [("192.168.1.100", "192.168.1.149"), ("192.168.1.151", "192.168.1.250")]
 
 
 def test_config_rejects_wifi_lan():

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import ipaddress
 import logging
 import os
 import signal
@@ -31,7 +32,8 @@ from typing import Callable, Dict, List, Optional
 from .bootstrap import Bootstrap, persist_nm_unmanaged
 from .config import Config, load_config
 from .db import Database, DbLogger
-from .lan_manager import LanManager, detect_lan_iface, ethernet_candidates, remember_lan_iface
+from .lan_manager import (LanManager, choose_lan_cidr, detect_lan_iface, ethernet_candidates,
+                          remember_lan_cidr, remember_lan_iface)
 from .net_engine import NetEngine, WanSpec, slot_mark, slot_table
 from .util import Runner
 from .wifi_manager import Lease, WifiManager, random_mac
@@ -344,6 +346,13 @@ class Router:
     def _step_dhcp(self, a: Adapter, now: float) -> None:
         lease = self.wifi.read_lease(a.iface)
         if lease and self.wifi.iface_has_ip(a.iface, lease.ip):
+            wan_net = ipaddress.ip_interface(f"{lease.ip}/{lease.prefix}").network
+            if wan_net.overlaps(self.cfg.lan_network):
+                self.db.set_build_check("lan_wan_overlap", "fail",
+                                        f"upstream Wi-Fi network {wan_net} overlaps the LAN {self.cfg.lan_network}; "
+                                        "set a different lan_cidr in /etc/multiwan/multiwan.json and "
+                                        "delete /var/lib/multiwan/lan_cidr")
+                return self._fail(a, f"upstream network {wan_net} overlaps LAN {self.cfg.lan_network}", now)
             a.lease = lease
             if not self.net.sync_wan_routes(a.spec(), main_default=False):
                 return self._fail(a, "route/rule sync failed", now)
@@ -645,7 +654,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     db.mark_all_adapters_absent()
     log = DbLogger(db, "daemon")
     runner = Runner(dry_run=args.dry_run)
-    log.info(f"multiwan daemon starting (LAN {cfg.lan_iface} {cfg.lan_cidr}{', dry-run' if args.dry_run else ''})")
+    log.info(f"multiwan daemon starting{' (dry-run)' if args.dry_run else ''}")
 
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -659,6 +668,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     if lan_iface is None:
         return 0  # stopped while waiting for an Ethernet port
     cfg.lan_iface = lan_iface
+    if cfg.lan_cidr == "auto":
+        cfg.lan_cidr, source = choose_lan_cidr(cfg, runner, log)
+        remember_lan_cidr(cfg, cfg.lan_cidr)
+    else:
+        source = "from config"
+    log.info(f"LAN {cfg.lan_iface} address {cfg.lan_cidr} ({source}); "
+             f"Web UI http://{cfg.lan_ip}:{cfg.ui_port}/")
+    db.set_build_check("lan_address", "ok", f"{cfg.lan_cidr} on {cfg.lan_iface} ({source})")
 
     lan = LanManager(cfg, runner, DbLogger(db, "lan"))
     lan.configure_interface()

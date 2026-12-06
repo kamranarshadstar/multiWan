@@ -1,13 +1,52 @@
 #!/bin/sh
-# Install MultiWAN into /opt/multiwan and enable the systemd service.
-# Usage: sudo ./install.sh [--no-start]
+# Install MultiWAN and start it. Everything is automatic:
+#   cd multiWan && sudo ./install.sh
+#
+# Options:
+#   --no-start     install and enable, but do not start now
+#   --keep-sleep   do not change lid-close / suspend behaviour on laptops
 set -eu
 
-[ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
+NO_START=0
+KEEP_SLEEP=0
+for arg in "$@"; do
+    case "$arg" in
+        --no-start) NO_START=1 ;;
+        --keep-sleep) KEEP_SLEEP=1 ;;
+        *) echo "unknown option: $arg" >&2; exit 1 ;;
+    esac
+done
+
+[ "$(id -u)" -eq 0 ] || { echo "Please run with sudo:  sudo ./install.sh" >&2; exit 1; }
+SRC=$(cd "$(dirname "$0")" && pwd)
+say() { printf '\n==> %s\n' "$*"; }
+
+# ---------------------------------------------------------------- packages
+# Installed now, while this machine still has internet through its normal connection.
+say "Installing required packages"
+if command -v apt-get >/dev/null; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -q
+    apt-get install -y -q --no-install-recommends python3 iproute2 nftables conntrack iw \
+        dnsmasq-base wpasupplicant udhcpc
+elif command -v dnf >/dev/null; then
+    dnf install -y python3 iproute nftables conntrack-tools iw dnsmasq wpa_supplicant dhcpcd
+elif command -v yum >/dev/null; then
+    yum install -y python3 iproute nftables conntrack-tools iw dnsmasq wpa_supplicant dhclient
+elif command -v pacman >/dev/null; then
+    pacman -Sy --noconfirm --needed python iproute2 nftables conntrack-tools iw dnsmasq wpa_supplicant dhcpcd
+elif command -v zypper >/dev/null; then
+    zypper --non-interactive install python3 iproute2 nftables conntrack-tools iw dnsmasq wpa_supplicant dhcpcd
+elif command -v apk >/dev/null; then
+    apk add python3 iproute2 nftables conntrack-tools iw dnsmasq wpa_supplicant busybox
+else
+    echo "No supported package manager found; the daemon will report missing packages in the Web UI." >&2
+fi
 command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 1; }
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' || { echo "python3 >= 3.8 required" >&2; exit 1; }
 
-SRC=$(cd "$(dirname "$0")" && pwd)
+# ---------------------------------------------------------------- files
+say "Installing MultiWAN to /opt/multiwan"
 install -d -m 0755 /opt/multiwan /etc/multiwan /var/lib/multiwan
 rm -rf /opt/multiwan/multiwan
 cp -r "$SRC/multiwan" /opt/multiwan/
@@ -15,21 +54,61 @@ cp "$SRC/README.md" "$SRC/ROUTER_HANDOFF.md" /opt/multiwan/
 chmod 0755 /opt/multiwan/multiwan/dhcp_hook.sh
 if [ ! -f /etc/multiwan/multiwan.json ]; then
     install -m 0644 "$SRC/config/multiwan.json" /etc/multiwan/multiwan.json
-    echo "Installed config /etc/multiwan/multiwan.json (the LAN Ethernet port is detected automatically)"
-elif grep -q '"lan_iface": *"eth0"' /etc/multiwan/multiwan.json && [ ! -e /sys/class/net/eth0 ]; then
-    sed -i 's/"lan_iface": *"eth0"/"lan_iface": "auto"/' /etc/multiwan/multiwan.json
-    echo "No eth0 on this machine: switched lan_iface to auto-detection"
+else
+    # Older configs: switch to automatic port/address detection.
+    if grep -q '"lan_iface": *"eth0"' /etc/multiwan/multiwan.json && [ ! -e /sys/class/net/eth0 ]; then
+        sed -i 's/"lan_iface": *"eth0"/"lan_iface": "auto"/' /etc/multiwan/multiwan.json
+    fi
+    sed -i 's#"lan_cidr": *"10\.50\.0\.1/24"#"lan_cidr": "auto"#' /etc/multiwan/multiwan.json
 fi
 
-if command -v systemctl >/dev/null; then
-    install -m 0644 "$SRC/systemd/multiwan.service" /etc/systemd/system/multiwan.service
-    systemctl daemon-reload
-    systemctl enable multiwan.service
-    if [ "${1:-}" != "--no-start" ]; then
-        systemctl restart multiwan.service
-        echo "multiwan started. Web UI: http://10.50.0.1:8080/ (from a computer on the Ethernet port)"
-        echo "Detected LAN port: journalctl -u multiwan | grep 'auto-detected LAN'"
-    fi
+# ---------------------------------------------------------------- laptops: never sleep
+if [ "$KEEP_SLEEP" -eq 0 ] && { ls /proc/acpi/button/lid/* >/dev/null 2>&1 || ls -d /sys/class/power_supply/BAT* >/dev/null 2>&1; }; then
+    say "Laptop detected: keep running with the lid closed and never suspend"
+    install -d -m 0755 /etc/systemd/logind.conf.d
+    cat > /etc/systemd/logind.conf.d/50-multiwan.conf <<'EOF'
+# Managed by multiwan: this machine is a router and must keep running.
+[Login]
+HandleLidSwitch=ignore
+HandleLidSwitchExternalPower=ignore
+HandleLidSwitchDocked=ignore
+HandleSuspendKey=ignore
+HandleHibernateKey=ignore
+IdleAction=ignore
+EOF
+    systemctl kill -s HUP systemd-logind 2>/dev/null || true   # reload without ending sessions
+    systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target >/dev/null 2>&1 || true
+    echo "  (undo: rm /etc/systemd/logind.conf.d/50-multiwan.conf; systemctl unmask sleep.target suspend.target hibernate.target hybrid-sleep.target)"
+fi
+
+# ---------------------------------------------------------------- service
+if ! command -v systemctl >/dev/null; then
+    echo "No systemd found. Start manually:  PYTHONPATH=/opt/multiwan python3 -m multiwan.daemon"
+    exit 0
+fi
+say "Enabling the multiwan service (starts on every boot)"
+install -m 0644 "$SRC/systemd/multiwan.service" /etc/systemd/system/multiwan.service
+systemctl daemon-reload
+systemctl enable multiwan.service >/dev/null
+[ "$NO_START" -eq 1 ] && { echo "Installed. Start with: systemctl start multiwan"; exit 0; }
+
+systemctl restart multiwan.service
+say "Starting (detecting the Ethernet port and LAN address)"
+i=0
+while [ $i -lt 60 ]; do
+    if [ -s /var/lib/multiwan/lan_cidr ] && [ -s /var/lib/multiwan/lan_iface ]; then break; fi
+    if ! systemctl is-active --quiet multiwan.service; then break; fi
+    sleep 1; i=$((i + 1))
+done
+if [ -s /var/lib/multiwan/lan_cidr ]; then
+    IP=$(cut -d/ -f1 /var/lib/multiwan/lan_cidr)
+    PORT=$(python3 -c 'import json;print(json.load(open("/etc/multiwan/multiwan.json")).get("ui_port", 8080))' 2>/dev/null || echo 8080)
+    echo
+    echo "  MultiWAN is running."
+    echo "  Ethernet LAN port : $(cat /var/lib/multiwan/lan_iface)"
+    echo "  Web UI            : http://$IP:$PORT/   (from a device plugged into that port)"
+    echo "  Logs              : journalctl -u multiwan -f"
 else
-    echo "No systemd: start with  PYTHONPATH=/opt/multiwan python3 -m multiwan.daemon"
+    echo "MultiWAN started but has not found a wired Ethernet port yet."
+    echo "Plug in an Ethernet cable/adapter; it is picked up automatically. Logs: journalctl -u multiwan -f"
 fi

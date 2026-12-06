@@ -12,6 +12,7 @@ from typing import Dict, List
 IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
 
 DEFAULT_CONFIG_PATH = "/etc/multiwan/multiwan.json"
+DEFAULT_LAN_CIDR = "192.168.50.254/24"
 
 
 def valid_iface(name: str) -> bool:
@@ -22,7 +23,8 @@ def valid_iface(name: str) -> bool:
 class Config:
     # LAN side
     lan_iface: str = "auto"  # "auto" = detect the physical Ethernet port
-    lan_cidr: str = "10.50.0.1/24"
+    # "auto": keep a static address already on the LAN port, else DEFAULT_LAN_CIDR.
+    lan_cidr: str = "auto"
     dhcp_range: str = ""  # "start,end" -- derived from lan_cidr when empty
     dhcp_lease_time: str = "12h"
     fallback_dns: List[str] = field(default_factory=lambda: ["1.1.1.1", "9.9.9.9"])
@@ -92,19 +94,27 @@ class Config:
         end = ipaddress.IPv4Address(int(net.broadcast_address) - 1)
         return str(start), str(end)
 
+    def effective_dhcp_ranges(self) -> list:
+        """DHCP pool(s), split around the router's own address so it is never handed out."""
+        start, end = (int(ipaddress.IPv4Address(x)) for x in self.effective_dhcp_range())
+        me = int(ipaddress.IPv4Address(self.lan_ip))
+        pieces = [(start, end)] if not start <= me <= end else [(start, me - 1), (me + 1, end)]
+        return [(str(ipaddress.IPv4Address(a)), str(ipaddress.IPv4Address(b))) for a, b in pieces if a <= b]
+
     def assoc_timeout(self, driver: str) -> int:
         return int(self.driver_assoc_timeouts.get(driver, self.default_assoc_timeout_sec))
 
     def validate(self) -> None:
         if self.lan_iface != "auto" and not valid_iface(self.lan_iface):
             raise ValueError(f"invalid lan_iface {self.lan_iface!r}")
-        iface = ipaddress.ip_interface(self.lan_cidr)
-        if iface.version != 4:
-            raise ValueError("lan_cidr must be IPv4")
-        if str(iface.ip) == "0.0.0.0":
-            raise ValueError("lan_cidr must be a concrete address")
         if self.lan_iface.startswith("wl"):
             raise ValueError("LAN interface must not be a Wi-Fi interface")
+        if self.lan_cidr != "auto":
+            iface = ipaddress.ip_interface(self.lan_cidr)
+            if iface.version != 4:
+                raise ValueError("lan_cidr must be IPv4")
+            if str(iface.ip) == "0.0.0.0" or iface.ip == iface.network.network_address:
+                raise ValueError("lan_cidr must be a concrete host address")
         for name in self.exclude_ifaces:
             if not valid_iface(name):
                 raise ValueError(f"invalid exclude_ifaces entry {name!r}")

@@ -10,7 +10,8 @@ from tests.fakes import Clock, FakeLan, FakeNet, FakeRunner, FakeWifi, NullLog
 def env(tmp_path):
     def make(ifaces=("wlan0", "wlan1"), ssid="Upstream", interval=86400, stagger=900, **kw):
         cfg = Config(db_path=str(tmp_path / "t.db"), run_dir=str(tmp_path / "run"),
-                     state_dir=str(tmp_path), drain_timeout_sec=60, **kw)
+                     state_dir=str(tmp_path), drain_timeout_sec=60,
+                     lan_cidr="192.168.50.254/24", **kw)
         db = Database(cfg.db_path)
         db.init_schema()
         db.set_wifi_config(ssid, "supersecret", "5ghz", interval, stagger)

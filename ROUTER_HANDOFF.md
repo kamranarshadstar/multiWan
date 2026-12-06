@@ -2,7 +2,7 @@
 
 ## 1. System Overview
 Build an IPv4-only Linux router managed by a Python daemon and an Ethernet-only Web UI backed by SQLite:
-- **LAN (`eth0`):** Fixed router IPv4 address (default `10.50.0.1/24`), running `dnsmasq` for LAN DHCP and DNS. Web UI is bound **only** to `eth0`'s IPv4 address.
+- **LAN (`eth0`):** Fixed router IPv4 address (default `192.168.50.254/24`), running `dnsmasq` for LAN DHCP and DNS. Web UI is bound **only** to `eth0`'s IPv4 address.
 - **WAN (`wlan0`..`wlanN`):** Multiple physical Wi-Fi client adapters (including mixed manufacturers) connecting to the upstream AP as separate clients.
 - **Load Balancing:** Per-connection round-robin (`ct state new` only) via `nftables` `conntrack` marks (`fwmark`) mapped to per-interface routing tables (`100 * index`) and `masquerade` NAT. Existing connections remain pinned to their assigned interface.
 - **Privacy & IPv4 Only:** System-wide IPv6 disabled; on `wlan*` WAN interfaces, drop broadcast/multicast and drop IP protocols other than `tcp`, `udp`, and essential `icmp` (PMTUD).
@@ -45,7 +45,7 @@ Tables needed:
 ## 5. Module Layout
 - `db.py`: SQLite WAL initialization, schema, write helpers, and log/status queries.
 - `bootstrap.py`: OS/package-manager detection, dependency & dnsmasq check/install, sysctl setup, and Web UI error/missing-package reporting.
-- `lan_manager.py`: Configure eth0 static IP (10.50.0.1/24) and dnsmasq DHCP/DNS on eth0.
+- `lan_manager.py`: Configure eth0 static IP (192.168.50.254/24) and dnsmasq DHCP/DNS on eth0.
 - `wifi_manager.py`: Discover `/sys/class/net/*/wireless`, apply SSID/PSK, set valid unicast locally administered MAC (`(b0 | 0x02) & 0xFE`), poll link/DHCP with per-driver timeouts, and read signal/frequency/stats.
 - `net_engine.py`: Manage per-adapter routing tables (`100*i`), `ip rule` (fwmark and source IP), nftables bal (`ct state new numgen inc mod N`), nat (masquerade), and priv (IPv4-only, drop broadcast/multicast, allow tcp/udp/PMTUD icmp on wlan*).
 - `daemon.py`: Main lock-guarded loop for hotplug, SSID/password pushes, staggered daily MAC rotation, and health/error recovery.
@@ -57,5 +57,5 @@ Tables needed:
 |---|---|
 | **DO** | Route and NAT each Wi-Fi adapter independently so the upstream AP sees separate clients. Balance new connections only (`ct state new` + conntrack marks). Dynamically read the new DHCP IP and gateway after hotplug or MAC rotation and update `ip route`, `ip rule` and nftables atomically. Stagger daily MAC rotations. Bind the Web UI strictly to eth0's IP and keep dnsmasq scoped to eth0. Store config, adapter status, build checks and logs in SQLite (WAL + busy_timeout). |
 | **DO NOT** | Bridge `wlan*`. Per-packet balance. Rotate MACs on multiple adapters at once. Let multiple managers fight over a `wlan*`. Hard-code interface names, gateways or vendor drivers. Expose the Web UI on `0.0.0.0` or `wlan*`. |
-| **RECOMMENDED** | nftables (`numgen inc mod N` + `ct mark`) and iproute2 policy routing. Non-overlapping LAN subnet (10.50.0.1/24) with dnsmasq (`interface=eth0`, `bind-interfaces`). Keep essential ICMP for PMTUD. `arp_ignore=1`, `arp_announce=2`, `rp_filter=2`. Per-adapter timeouts when polling association. |
+| **RECOMMENDED** | nftables (`numgen inc mod N` + `ct mark`) and iproute2 policy routing. Non-overlapping LAN subnet (192.168.50.254/24) with dnsmasq (`interface=eth0`, `bind-interfaces`). Keep essential ICMP for PMTUD. `arp_ignore=1`, `arp_announce=2`, `rp_filter=2`. Per-adapter timeouts when polling association. |
 | **NOT RECOMMENDED** | Virtual STA sub-interfaces on one radio for the same SSID. Blocking 100% of ICMP. Fixed `sleep()` delays during MAC rotation. SQLite without WAL and a busy timeout. |
