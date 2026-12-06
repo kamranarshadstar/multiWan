@@ -12,6 +12,7 @@ import ipaddress
 import re
 
 from .config import DEFAULT_LAN_CIDR, Config, valid_iface
+from .dhcp import conf_file_of, dnsmasq_dhcp_lines, parse_dnsmasq_conf
 from .util import Runner, read_file, write_file
 
 VIRTUAL_PREFIXES = ("lo", "wl", "veth", "docker", "br-", "virbr", "vnet", "tun", "tap", "wg",
@@ -134,12 +135,27 @@ def remember_lan_iface(cfg: Config, name: str) -> None:
         pass
 
 
+def effective_ranges(cfg: Config, dhcp: Optional[dict]) -> List[tuple]:
+    if dhcp and dhcp.get("range_start") and dhcp.get("range_end"):
+        c = Config(lan_iface=cfg.lan_iface, lan_cidr=cfg.lan_cidr,
+                   dhcp_range=f"{dhcp['range_start']},{dhcp['range_end']}")
+        return c.effective_dhcp_ranges()
+    return cfg.effective_dhcp_ranges()
+
+
 def build_dnsmasq_conf(cfg: Config, servers_file: str, leases_file: str,
-                       dhcp_only: bool = False, client_dns: Optional[List[str]] = None) -> str:
+                       dhcp_only: bool = False, client_dns: Optional[List[str]] = None,
+                       dhcp: Optional[dict] = None) -> str:
     """dnsmasq scoped to the LAN port. ``dhcp_only`` disables its DNS server (port=0) when
-    another program already owns port 53; clients are then given the upstream DNS directly."""
+    another program already owns port 53; clients are then given the upstream DNS directly.
+    ``dhcp`` holds the user's DHCP settings from the Web UI (range, lease time, DNS, fixed IPs)."""
     mask = str(cfg.lan_network.netmask)
-    ranges = [f"dhcp-range={a},{b},{mask},{cfg.dhcp_lease_time}" for a, b in cfg.effective_dhcp_ranges()]
+    settings = dict(dhcp or {})
+    settings.setdefault("lease_time", cfg.dhcp_lease_time)
+    if not settings.get("lease_time"):
+        settings["lease_time"] = cfg.dhcp_lease_time
+    ranges = dnsmasq_dhcp_lines(settings, effective_ranges(cfg, dhcp), mask)
+    custom_dns = settings.get("dns_mode") == "custom" and settings.get("dns_servers")
     lines = [
         "# Managed by multiwan -- scoped to the LAN interface only",
         f"interface={cfg.lan_iface}",
@@ -147,7 +163,7 @@ def build_dnsmasq_conf(cfg: Config, servers_file: str, leases_file: str,
         f"listen-address={cfg.lan_ip}",
     ]
     if dhcp_only:
-        dns = ",".join(client_dns or cfg.fallback_dns)
+        dns = ",".join(custom_dns or client_dns or cfg.fallback_dns)
         lines += ["port=0", f"dhcp-option=option:dns-server,{dns}"]
     else:
         lines += [
@@ -159,7 +175,7 @@ def build_dnsmasq_conf(cfg: Config, servers_file: str, leases_file: str,
             "stop-dns-rebind",
             "rebind-localhost-ok",
             "cache-size=1000",
-            f"dhcp-option=option:dns-server,{cfg.lan_ip}",
+            f"dhcp-option=option:dns-server,{','.join(custom_dns or [cfg.lan_ip])}",
         ]
     lines += [
         *ranges,
@@ -179,11 +195,10 @@ def _local_host(local: str) -> str:
     return host.split("%", 1)[0].strip("[]")
 
 
-def port_owners(runner: Runner, port: int, udp: bool = True, addresses: Optional[List[str]] = None,
-                exclude_pids: Optional[List[int]] = None) -> List[str]:
-    """Describe processes listening on a local port, e.g. 'unbound (pid 945, unbound.service) on
-    192.168.50.254:53'. With ``addresses``, only sockets bound to one of them or to a wildcard
-    count (127.0.0.53 does not block 192.168.50.254)."""
+def port_listeners(runner: Runner, port: int, udp: bool = True, addresses: Optional[List[str]] = None,
+                   exclude_pids: Optional[List[int]] = None) -> List[tuple]:
+    """[(process name, pid, local address)] listening on a local port. With ``addresses``, only
+    sockets bound to one of them or to a wildcard count (127.0.0.53 does not block 192.168.50.254)."""
     res = runner.run(["ss", "-H", "-lnp" + ("u" if udp else "t"), f"sport = :{port}"], timeout=5)
     wild = {"0.0.0.0", "*", ""}
     out = []
@@ -192,16 +207,30 @@ def port_owners(runner: Runner, port: int, udp: bool = True, addresses: Optional
         local = toks[3] if len(toks) > 3 else "?"
         if addresses is not None and _local_host(local) not in wild | set(addresses):
             continue
-        owners = _SS_USER_RE.findall(line) or [("unknown process", "0")]
-        for name, pid in owners:
+        for name, pid in _SS_USER_RE.findall(line) or [("unknown process", "0")]:
             if exclude_pids and int(pid) in exclude_pids:
                 continue
-            unit = ""
-            for cg in read_file(f"/proc/{pid}/cgroup").splitlines():
-                last = cg.rsplit("/", 1)[-1]
-                if last.endswith(".service"):
-                    unit = last
-            out.append(f"{name} (pid {pid}{', ' + unit if unit else ''}) on {local}")
+            out.append((name, int(pid), local))
+    return out
+
+
+def _unit_of(pid: int) -> str:
+    unit = ""
+    for cg in read_file(f"/proc/{pid}/cgroup").splitlines():
+        last = cg.rsplit("/", 1)[-1]
+        if last.endswith(".service"):
+            unit = last
+    return unit
+
+
+def port_owners(runner: Runner, port: int, udp: bool = True, addresses: Optional[List[str]] = None,
+                exclude_pids: Optional[List[int]] = None) -> List[str]:
+    """Describe processes listening on a local port, e.g. 'unbound (pid 945, unbound.service) on
+    192.168.50.254:53'."""
+    out = []
+    for name, pid, local in port_listeners(runner, port, udp, addresses, exclude_pids):
+        unit = _unit_of(pid)
+        out.append(f"{name} (pid {pid}{', ' + unit if unit else ''}) on {local}")
     return sorted(set(out))
 
 
@@ -230,6 +259,8 @@ class LanManager:
         self.external_detail = ""
         self._checked_external = False
         self.dns_on_lan_ip = False
+        self.external_dhcp: dict = {}
+        self.dhcp: Optional[dict] = None
 
     def configure_interface(self) -> bool:
         iface = self.cfg.lan_iface
@@ -292,6 +323,14 @@ class LanManager:
             return False
         dns = sorted(set(port_owners(self.r, 53, True, [self.cfg.lan_ip]) +
                          port_owners(self.r, 53, False, [self.cfg.lan_ip])))
+        lst = port_listeners(self.r, 67, udp=True, addresses=[self.cfg.lan_ip])
+        name, pid, _ = lst[0] if lst else ("unknown", 0, "")
+        info = {"server": name, "pid": pid, "unit": _unit_of(pid) if pid else ""}
+        if name == "dnsmasq" and pid:
+            conf = conf_file_of(pid)
+            if conf:
+                info.update(parse_dnsmasq_conf(conf))
+        self.external_dhcp = info
         self.external = True
         self.problem = ""
         self.external_detail = (f"LAN DHCP already served by {'; '.join(dhcp)}"
@@ -352,7 +391,7 @@ class LanManager:
             write_file(self.servers_path, build_servers_file(self.current_dns or self.cfg.fallback_dns))
         client_dns = [self.cfg.lan_ip] if self.dns_on_lan_ip else self.current_dns
         write_file(self.conf_path, build_dnsmasq_conf(self.cfg, self.servers_path, self.leases_path,
-                                                      self.dhcp_only, client_dns))
+                                                      self.dhcp_only, client_dns, self.dhcp))
         if self.r.dry_run:
             return True
         test = self.r.run(["dnsmasq", "--test", "-C", self.conf_path])
@@ -371,6 +410,38 @@ class LanManager:
         mode = "DHCP only" if self.dhcp_only else "DHCP + DNS"
         self.log.info(f"dnsmasq started on {self.cfg.lan_iface} ({self.cfg.lan_ip}, {mode}) pid {self.proc.pid}")
         return True
+
+    def apply_dhcp_settings(self, settings: dict) -> None:
+        """New DHCP settings from the Web UI: regenerate and restart our dnsmasq if it runs."""
+        self.dhcp = settings
+        if self.running():
+            self._restart_now = True
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+            self.log.info("DHCP settings changed; dnsmasq restarting")
+
+    def dhcp_status(self) -> dict:
+        """What actually serves DHCP on the LAN right now, for the Web UI."""
+        if self.external:
+            ext = dict(self.external_dhcp)
+            return {"mode": "external", "lan_iface": self.cfg.lan_iface, "lan_cidr": self.cfg.lan_cidr,
+                    "server": ext.pop("server", "?"), "pid": ext.pop("pid", 0), "unit": ext.pop("unit", ""),
+                    "effective": ext, "lease_file": ext.get("lease_file", "")}
+        d = dict(self.dhcp or {})
+        rng = effective_ranges(self.cfg, d) if self.cfg.lan_cidr != "auto" else []
+        dns = d.get("dns_servers") if d.get("dns_mode") == "custom" else \
+            ([self.cfg.lan_ip] if not self.dhcp_only or self.dns_on_lan_ip else self.current_dns)
+        return {"mode": "multiwan" if self.running() else "stopped", "lan_iface": self.cfg.lan_iface,
+                "lan_cidr": self.cfg.lan_cidr, "server": "dnsmasq (MultiWAN)",
+                "pid": self.proc.pid if self.running() else 0, "unit": "multiwan.service",
+                "effective": {"ranges": [f"{a} – {b}" for a, b in rng],
+                              "lease_time": d.get("lease_time") or self.cfg.dhcp_lease_time,
+                              "router": self.cfg.lan_ip, "dns": dns or [],
+                              "static_leases": d.get("static_leases") or []},
+                "lease_file": self.leases_path, "problem": self.problem}
 
     def healthy(self) -> bool:
         """Running for a few seconds = it bound its sockets successfully."""

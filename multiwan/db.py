@@ -69,6 +69,18 @@ CREATE TABLE IF NOT EXISTS logs (
 CREATE INDEX IF NOT EXISTS logs_created_idx ON logs(created_at);
 CREATE INDEX IF NOT EXISTS logs_level_idx ON logs(level);
 
+CREATE TABLE IF NOT EXISTS dhcp_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    data TEXT NOT NULL DEFAULT '{}',
+    updated_at REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS actions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     action TEXT NOT NULL,
@@ -248,6 +260,35 @@ class Database:
                 "DELETE FROM logs WHERE id <= (SELECT COALESCE(MAX(id), 0) - ? FROM logs)", (keep,)
             )
 
+
+    # -- LAN DHCP settings ------------------------------------------------
+    def get_dhcp_config(self) -> Dict[str, Any]:
+        from .dhcp import DEFAULTS
+        rows = self.query("SELECT data, updated_at FROM dhcp_config WHERE id=1")
+        data = dict(DEFAULTS)
+        if rows:
+            data.update(json.loads(rows[0]["data"] or "{}"))
+            data["updated_at"] = rows[0]["updated_at"]
+        else:
+            data["updated_at"] = 0
+        return data
+
+    def set_dhcp_config(self, clean: Dict[str, Any]) -> None:
+        with self.write() as w:
+            w.execute("INSERT INTO dhcp_config (id, data, updated_at) VALUES (1, ?, ?) "
+                      "ON CONFLICT(id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
+                      (json.dumps(clean), time.time()))
+
+    # -- small JSON state shared from the daemon to the Web UI -----------
+    def set_state(self, key: str, value: Any) -> None:
+        with self.write() as w:
+            w.execute("INSERT INTO state (key, value, updated_at) VALUES (?,?,?) ON CONFLICT(key) "
+                      "DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                      (key, json.dumps(value), time.time()))
+
+    def get_state(self, key: str, default: Any = None) -> Any:
+        rows = self.query("SELECT value FROM state WHERE key=?", (key,))
+        return json.loads(rows[0]["value"]) if rows else default
 
     # -- actions (Web UI -> daemon queue) ----------------------------------
     def queue_action(self, action: str, target: str = "") -> int:

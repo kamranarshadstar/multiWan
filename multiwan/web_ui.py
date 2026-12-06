@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .config import valid_iface
 from .db import Database
+from .dhcp import parse_leases, validate_dhcp
 
 log = logging.getLogger("multiwan.web_ui")
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -147,6 +148,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, fh.read(), "text/html; charset=utf-8")
         elif path.path == "/api/status":
             self._json(200, status_payload(self.db, self.lan_iface))
+        elif path.path == "/api/dhcp":
+            st = self.db.get_state("dhcp", {}) or {}
+            lf = st.get("lease_file") or ""
+            self._json(200, {"status": st, "settings": self.db.get_dhcp_config(),
+                             "leases": parse_leases(lf) if lf.startswith("/") else []})
         elif path.path == "/api/live":
             self._json(200, live_payload(self.db, self.lan_iface))
         elif path.path == "/api/actions":
@@ -197,6 +203,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": str(exc)})
             self.db.log("info", "web_ui", f"Wi-Fi settings updated from {self.client_address[0]}")
             return self._json(200, {"ok": True})
+        if path == "/api/dhcp":
+            st = self.db.get_state("dhcp", {}) or {}
+            if not st.get("lan_cidr") or st["lan_cidr"] == "auto":
+                return self._json(503, {"error": "router is still starting; try again in a few seconds"})
+            try:
+                clean = validate_dhcp(data, st["lan_cidr"])
+            except (ValueError, TypeError, AttributeError) as exc:
+                return self._json(400, {"error": str(exc)})
+            self.db.set_dhcp_config(clean)
+            self.db.log("info", "web_ui", f"LAN DHCP settings updated from {self.client_address[0]}")
+            return self._json(200, {"ok": True, "settings": clean})
         if path == "/api/actions":
             action, target = str(data.get("action", "")), str(data.get("target", ""))
             if target and target != "all" and not valid_iface(target):

@@ -57,8 +57,13 @@ The full design spec is in [`ROUTER_HANDOFF.md`](ROUTER_HANDOFF.md).
   MAC or re-apply all network rules. Every minute, self-repair restores missing nftables
   tables, ip rules, per-WAN routes, IPv4 forwarding and the Web UI firewall opening, and
   logs each fix.
-- **Web UI** (Python standard library only). Tabs for Overview, Diagnostics, Health, Logs and
-  Settings. Each adapter card has live download/upload bars and a 60-second graph,
+- **LAN & DHCP tab.** Shows which DHCP server hands out addresses on the LAN, its settings and
+  current leases. MultiWAN's own DHCP settings can be edited there: address pool, lease time,
+  DNS given to devices and fixed addresses (one click turns a lease into a fixed address). If
+  another DHCP server was already running on the LAN, MultiWAN leaves it in charge and shows
+  its settings read-only.
+- **Web UI** (Python standard library only). Tabs for Overview, Diagnostics, LAN & DHCP, Health,
+  Logs and Settings. Signal strength is coloured from green (strong) to red (weak). Each adapter card has live download/upload bars and a 60-second graph,
   updated every second. Shows a card per adapter (state, MAC,
   IP/gateway, channel/frequency, signal, mark/table, connections, traffic, last/next
   rotation, errors) with a *Rotate MAC now* button. It also shows the build-health

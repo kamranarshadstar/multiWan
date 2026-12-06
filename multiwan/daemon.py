@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import ipaddress
+import json
 import logging
 import os
 import signal
@@ -153,6 +154,8 @@ class Router:
         self._diag_thread: Optional[threading.Thread] = None
         self._build_rounds = 0
         self.repairs = 0
+        self._dhcp_updated: Optional[float] = None
+        self._dhcp_state = ""
 
     # ------------------------------------------------------------------ utils
     def _default_health(self, a: Adapter) -> bool:
@@ -582,6 +585,21 @@ class Router:
             bootstrap.check_sysctls()
         db.prune_logs()
 
+    # ------------------------------------------------------------------ DHCP
+    def sync_dhcp(self) -> None:
+        """Push DHCP settings saved in the Web UI to dnsmasq; publish what serves DHCP."""
+        d = self.db.get_dhcp_config()
+        if d.get("updated_at") != self._dhcp_updated:
+            first = self._dhcp_updated is None
+            self._dhcp_updated = d.get("updated_at")
+            self.lan.apply_dhcp_settings({k: v for k, v in d.items() if k != "updated_at"})
+            if not first:
+                self.log.info("LAN DHCP settings updated from the Web UI")
+        st = json.dumps(self.lan.dhcp_status(), sort_keys=True)
+        if st != self._dhcp_state:
+            self._dhcp_state = st
+            self.db.set_state("dhcp", json.loads(st))
+
     # -------------------------------------------------------------- actions
     def process_actions(self, now: float) -> None:
         """Run actions queued by the Web UI (diagnose, reconnect, rotate, reapply)."""
@@ -757,6 +775,7 @@ class Router:
             self.sync_balancer()
             self.refresh_metrics(now)
             self.persist()
+            self.sync_dhcp()
             self.lan.ensure_dnsmasq()
             self.supervise_web_ui(now)
             self.build_checks(now, bootstrap)

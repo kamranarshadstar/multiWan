@@ -150,6 +150,8 @@ class FakeLan:
 
     def running(self): return True
     def healthy(self): return True
+    def apply_dhcp_settings(self, d): self.dhcp = d
+    def dhcp_status(self): return {"mode": "multiwan", "effective": {}, "lease_file": ""}
     def status(self): return "running (DHCP + DNS)"
     def has_ip(self): return True
     def lease_count(self): return 0

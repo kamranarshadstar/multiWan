@@ -8,12 +8,15 @@
 :root{
   --bg:#f4f6f9;--card:#ffffff;--fg:#1b2130;--mut:#667085;--line:#e4e7ec;--soft:#f0f2f6;
   --acc:#2f62d8;--acc-fg:#fff;--ok:#16834a;--warn:#b26b00;--fail:#c4321d;--info:#5d6b82;
-  --rx:#2f62d8;--tx:#0e9f8e;--radius:10px;--shadow:0 1px 2px rgba(16,24,40,.06);
+  --rx:#2f62d8;--tx:#0e9f8e;--radius:10px;
+  --sig5:#15803d;--sig4:#65a30d;--sig3:#ca8a04;--sig2:#ea580c;--sig1:#dc2626;--shadow:0 1px 2px rgba(16,24,40,.06);
 }
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
   --bg:#0f1218;--card:#181c24;--fg:#e7eaf0;--mut:#98a2b3;--line:#2a303c;--soft:#20252f;
-  --acc:#7aa2ff;--acc-fg:#0f1218;--ok:#4cc38a;--warn:#f0b450;--fail:#ff7a66;--info:#a3aec2;--rx:#7aa2ff;--tx:#3dd6c3}}
+  --acc:#7aa2ff;--acc-fg:#0f1218;--ok:#4cc38a;--warn:#f0b450;--fail:#ff7a66;--info:#a3aec2;--rx:#7aa2ff;--tx:#3dd6c3;
+  --sig5:#4ade80;--sig4:#a3e635;--sig3:#facc15;--sig2:#fb923c;--sig1:#f87171}}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg)}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}
 .mut{color:var(--mut)}
@@ -68,6 +71,7 @@ svg.spark{display:block;width:100%;height:46px;margin-top:6px}
 .mini i{display:block;height:100%;background:var(--acc)}
 .acts{margin-top:auto;padding:10px 16px 14px;display:flex;gap:8px;flex-wrap:wrap;border-top:1px solid var(--line)}
 .err{color:var(--fail)}
+.sigicon{display:inline-flex}
 .empty{padding:28px;text-align:center;color:var(--mut)}
 /* tables */
 .tbl{width:100%;border-collapse:collapse;table-layout:fixed}
@@ -89,6 +93,7 @@ details.rep summary::-webkit-details-marker{display:none}
 .form{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:14px 18px}
 .form label{display:grid;gap:5px;font-size:12.5px;color:var(--mut)}
 .form .full{grid-column:1/-1}
+.tbl input{width:100%}
 .form label.check{display:flex;align-items:center;gap:8px;align-self:end;min-height:38px;color:var(--fg);font-size:14px}
 .help{font-size:12px;color:var(--mut)}
 .toast{position:fixed;right:18px;bottom:18px;max-width:420px;padding:10px 14px;border-radius:8px;background:var(--fg);color:var(--bg);box-shadow:0 6px 24px rgba(0,0,0,.2);opacity:0;transform:translateY(8px);transition:.25s;pointer-events:none;z-index:9}
@@ -118,6 +123,7 @@ details.rep summary::-webkit-details-marker{display:none}
     <nav class="tabs" role="tablist">
       <button role="tab" data-tab="overview" aria-selected="true">Overview</button>
       <button role="tab" data-tab="diagnostics">Diagnostics</button>
+      <button role="tab" data-tab="dhcp">LAN &amp; DHCP</button>
       <button role="tab" data-tab="health">Health<span class="badge" id="b-health">0</span></button>
       <button role="tab" data-tab="logs">Logs<span class="badge" id="b-logs">0</span></button>
       <button role="tab" data-tab="settings">Settings</button>
@@ -158,6 +164,36 @@ details.rep summary::-webkit-details-marker{display:none}
         <thead><tr><th>Time</th><th>Action</th><th>Target</th><th>Status</th><th>Result</th></tr></thead>
         <tbody id="actions"></tbody></table>
     </div>
+  </section>
+
+  <section id="tab-dhcp" class="stack" hidden>
+    <div class="card">
+      <div class="pad row between"><h2>DHCP server on the LAN</h2><span id="dhcp-who" class="pill s-info">loading</span></div>
+      <div id="dhcp-note" class="pad help" style="padding-top:0"></div>
+      <div class="kv" id="dhcp-eff" style="padding-top:0"></div>
+    </div>
+    <div class="card">
+      <div class="pad row between"><h2>Address leases</h2><span class="mut" id="lease-count"></span></div>
+      <table class="tbl"><colgroup><col style="width:22%"><col style="width:26%"><col style="width:22%"><col style="width:16%"><col></colgroup>
+        <thead><tr><th>IP address</th><th>MAC address</th><th>Name</th><th>Expires</th><th></th></tr></thead><tbody id="leases"></tbody></table>
+    </div>
+    <form class="card pad" id="dhcpform">
+      <h2 style="margin-bottom:4px">MultiWAN DHCP settings</h2>
+      <div class="help" id="dhcp-applies" style="margin-bottom:14px"></div>
+      <div class="form">
+        <label>First address in pool<input name="range_start" placeholder="automatic"></label>
+        <label>Last address in pool<input name="range_end" placeholder="automatic"></label>
+        <label>Lease time<input name="lease_time" placeholder="12h" list="lease-opts"><datalist id="lease-opts"><option value="1h"><option value="12h"><option value="1d"><option value="7d"><option value="infinite"></datalist></label>
+        <label>DNS given to devices<select name="dns_mode"><option value="router">This router</option><option value="custom">Custom servers</option></select></label>
+        <label class="full" id="dns-custom-wrap">Custom DNS servers (comma separated)<input name="dns_servers" placeholder="1.1.1.1, 9.9.9.9"></label>
+      </div>
+      <h2 style="margin:22px 0 4px">Fixed addresses</h2>
+      <div class="help" style="margin-bottom:10px">A device with this MAC address always gets the same IP.</div>
+      <table class="tbl"><colgroup><col style="width:32%"><col style="width:26%"><col><col style="width:90px"></colgroup>
+        <thead><tr><th>MAC address</th><th>IP address</th><th>Name (optional)</th><th></th></tr></thead><tbody id="statics"></tbody></table>
+      <div class="row" style="margin-top:10px"><button type="button" id="add-static">Add fixed address</button></div>
+      <div class="row" style="margin-top:20px"><button class="primary" type="submit">Save DHCP settings</button><span class="help" id="dhcp-saved"></span></div>
+    </form>
   </section>
 
   <section id="tab-health" class="stack" hidden>
@@ -221,7 +257,10 @@ const ago = t => {if (!t) return "—"; const d = Math.round(t - Date.now()/1000
   const s = a < 90 ? a + "s" : a < 5400 ? Math.round(a/60) + " min" : (a/3600).toFixed(1) + " h"; return d >= 0 ? "in " + s : s + " ago"};
 const ts = t => t ? new Date(t*1000).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit",second:"2-digit"}) : "—";
 const stateCls = st => /^active/.test(st) ? "s-ok" : /error|removed/.test(st) ? "s-fail" : /degraded|rotat|drain/.test(st) ? "s-warn" : "s-info";
-const sigQuality = d => d == null ? ["—", 0] : d >= -55 ? ["excellent", 100] : d >= -65 ? ["good", 75] : d >= -72 ? ["fair", 50] : d >= -80 ? ["weak", 25] : ["very weak", 10];
+// [label, bar %, colour]: green = strong ... red = weak
+const sigQuality = d => d == null ? ["no signal", 0, "var(--info)"]
+  : d >= -55 ? ["excellent", 100, "var(--sig5)"] : d >= -65 ? ["good", 78, "var(--sig4)"]
+  : d >= -72 ? ["fair", 55, "var(--sig3)"] : d >= -80 ? ["weak", 32, "var(--sig2)"] : ["very weak", 12, "var(--sig1)"];
 
 let status = null, live = {prev: null, rates: {}, hist: {}, peak: store.get("peak", {})};
 let actions = [], logFilter = {level:"", comp:"", text:""};
@@ -238,6 +277,7 @@ function showTab(name){
   document.querySelectorAll("main > section").forEach(s => s.hidden = s.id !== "tab-" + name);
   store.set("tab", name); if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
   if (name === "diagnostics") refreshActions();
+  if (name === "dhcp") refreshDhcp();
 }
 document.querySelector("nav.tabs").addEventListener("click", e => {const b = e.target.closest("button[data-tab]"); if (b) showTab(b.dataset.tab)});
 
@@ -304,12 +344,17 @@ function paintLive(){
 }
 
 /* ---------- status (3 s) ---------- */
+function sigBars(pct){
+  const n = pct >= 90 ? 4 : pct >= 70 ? 3 : pct >= 45 ? 2 : 1;
+  return `<svg width="22" height="16" viewBox="0 0 22 16" aria-hidden="true">${[0,1,2,3].map(i =>
+    `<rect x="${i*6}" y="${12 - i*4}" width="4" height="${4 + i*4}" rx="1" fill="currentColor" opacity="${i < n ? 1 : .22}"/>`).join("")}</svg>`;
+}
 function adapterCard(a, totalConns){
-  const [q, qp] = sigQuality(a.signal_dbm), share = totalConns ? Math.round(100*a.active_conns/totalConns) : 0;
+  const [q, qp, qc] = sigQuality(a.signal_dbm), share = totalConns ? Math.round(100*a.active_conns/totalConns) : 0;
   const busy = /rotat|drain/.test(a.state);
   return `<div class="card ad" id="ad-${esc(a.iface)}">
     <div class="ad-h"><div><div class="name mono">${esc(a.iface)}</div><div class="sub">${esc(a.driver)}${a.phy ? " · " + esc(a.phy) : ""} · slot ${a.slot ?? "—"}</div></div>
-      <span class="pill ${stateCls(a.state)}">${esc(a.state)}</span></div>
+      <div class="row" style="flex-wrap:nowrap">${a.signal_dbm != null ? `<span class="sigicon" title="signal ${a.signal_dbm} dBm (${q})" style="color:${qc}">${sigBars(qp)}</span>` : ""}<span class="pill ${stateCls(a.state)}">${esc(a.state)}</span></div></div>
     <div class="live">
       <div class="meter" title="Download"><span class="lbl" style="color:var(--rx)">↓</span><div class="bar rx"><i class="rxb"></i></div><span class="val rxv">—</span></div>
       <div class="meter" title="Upload"><span class="lbl" style="color:var(--tx)">↑</span><div class="bar tx"><i class="txb"></i></div><span class="val txv">—</span></div>
@@ -320,7 +365,7 @@ function adapterCard(a, totalConns){
       <span>IPv4 → gateway</span><span class="mono">${esc(a.ipv4 || "—")} → ${esc(a.gateway || "—")}</span>
       <span>MAC</span><span class="mono">${esc(a.mac)}${a.mac && a.perm_mac && a.mac !== a.perm_mac ? ' <span class="mut">(random)</span>' : ""}</span>
       <span>Channel</span><span>${a.channel ?? "—"}${a.freq_mhz ? ` · ${a.freq_mhz} MHz` : ""}${a.link_mbps ? ` · ${a.link_mbps} Mbit/s link` : ""}</span>
-      <span>Signal</span><span>${a.signal_dbm != null ? a.signal_dbm + " dBm · " + q : "—"}<div class="mini"><i style="width:${qp}%;background:${qp >= 50 ? "var(--ok)" : qp >= 25 ? "var(--warn)" : "var(--fail)"}"></i></div></span>
+      <span>Signal</span><span><b style="color:${qc}">${a.signal_dbm != null ? a.signal_dbm + " dBm" : "—"}</b> <span style="color:${qc}">${q}</span><div class="mini"><i style="width:${qp}%;background:${qc}"></i></div></span>
       <span>Connections</span><span>${a.active_conns} · ${share}% of connections<div class="mini"><i style="width:${share}%"></i></div></span>
       <span>Total traffic</span><span>↓ ${fmtBytes(a.rx_bytes)} · ↑ ${fmtBytes(a.tx_bytes)}</span>
       <span>Table / mark</span><span class="mono">${a.route_table ?? "—"} / ${a.mark ?? "—"}</span>
@@ -408,6 +453,62 @@ async function refreshActions(){
   else if (lastDiag && lastDiag.id !== refreshActions.shown) { refreshActions.shown = lastDiag.id; renderReport(lastDiag.result, lastDiag.finished_at) }
 }
 
+/* ---------- LAN & DHCP ---------- */
+let dhcpLoaded = false;
+function staticRow(h){
+  return `<tr><td><input class="mono" data-f="mac" value="${esc(h.mac || "")}" placeholder="aa:bb:cc:dd:ee:ff"></td>
+    <td><input class="mono" data-f="ip" value="${esc(h.ip || "")}" placeholder="192.168.50.20"></td>
+    <td><input data-f="name" value="${esc(h.name || "")}" placeholder="e.g. printer"></td>
+    <td><button type="button" data-del>Remove</button></td></tr>`;
+}
+function addStatic(h){ $("#statics").insertAdjacentHTML("beforeend", staticRow(h || {})) }
+function syncDnsField(){ $("#dns-custom-wrap").hidden = $("#dhcpform").dns_mode.value !== "custom" }
+async function refreshDhcp(){
+  let d; try { d = await (await fetch("/api/dhcp")).json() } catch { return }
+  const st = d.status || {}, eff = st.effective || {}, ext = st.mode === "external";
+  const who = $("#dhcp-who");
+  who.className = "pill " + (st.mode === "stopped" ? "s-fail" : ext ? "s-info" : "s-ok");
+  who.textContent = ext ? `existing service: ${st.unit || st.server}` : st.mode === "multiwan" ? "MultiWAN" : st.mode ? "not running" : "loading";
+  $("#dhcp-note").innerHTML = ext
+    ? `Addresses on <b class="mono">${esc(st.lan_iface)}</b> are handed out by <b>${esc(st.server)}</b> (pid ${esc(st.pid)}${st.unit ? ", " + esc(st.unit) : ""}), which was set up before MultiWAN. MultiWAN leaves it in charge so there are never two DHCP servers on one network. The values below are read from <span class="mono">${esc(eff.conf_file || "its configuration")}</span>; edit that file to change them.`
+    : `MultiWAN's own DHCP server hands out addresses on <b class="mono">${esc(st.lan_iface || "")}</b> (LAN ${esc(st.lan_cidr || "")}).${st.problem ? ` <span class="err">${esc(st.problem)}</span>` : ""}`;
+  const statics = (eff.static_leases || []).map(h => `${h.ip || "?"} ← ${h.mac || "?"}${h.name ? " (" + h.name + ")" : ""}`);
+  $("#dhcp-eff").innerHTML = [["Address pool", (eff.ranges || []).join(", ") || "—"], ["Lease time", eff.lease_time || "—"],
+    ["Gateway given", eff.router || "—"], ["DNS given", (eff.dns || []).join(", ") || "—"], ["Fixed addresses", statics.join("; ") || "none"]]
+    .map(([k, v]) => `<span>${k}</span><span class="mono">${esc(v)}</span>`).join("");
+  const now = Date.now()/1000, fixedMacs = new Set((d.settings.static_leases || []).map(h => h.mac));
+  $("#lease-count").textContent = `${d.leases.length} lease${d.leases.length === 1 ? "" : "s"}`;
+  $("#leases").innerHTML = d.leases.length ? d.leases.map(l => `<tr><td class="mono">${esc(l.ip)}</td><td class="mono">${esc(l.mac)}</td><td>${esc(l.name || "—")}</td>
+      <td>${l.expires ? (l.expires < now ? '<span class="err">expired</span>' : ago(l.expires)) : "never"}</td>
+      <td>${ext || fixedMacs.has(l.mac) ? "" : `<button type="button" data-fix='${esc(JSON.stringify({mac:l.mac, ip:l.ip, name:l.name}))}'>Make fixed</button>`}</td></tr>`).join("")
+    : '<tr><td colspan="5" class="empty">No devices have an address yet.</td></tr>';
+  $("#dhcp-applies").textContent = ext
+    ? "Saved here and used whenever MultiWAN runs the LAN's DHCP server itself (it does not while the existing service above is running)."
+    : "Changes apply immediately; devices pick them up when they renew their lease.";
+  if (!dhcpLoaded) {
+    const f = $("#dhcpform"), s = d.settings; dhcpLoaded = true;
+    f.range_start.value = s.range_start || ""; f.range_end.value = s.range_end || ""; f.lease_time.value = s.lease_time || "12h";
+    f.dns_mode.value = s.dns_mode || "router"; f.dns_servers.value = (s.dns_servers || []).join(", ");
+    $("#statics").innerHTML = ""; (s.static_leases || []).forEach(addStatic); syncDnsField();
+  }
+}
+$("#add-static").addEventListener("click", () => addStatic());
+$("#dhcpform").dns_mode.addEventListener("change", syncDnsField);
+document.addEventListener("click", e => {
+  const del = e.target.closest("button[data-del]"); if (del) del.closest("tr").remove();
+  const fix = e.target.closest("button[data-fix]");
+  if (fix) { addStatic(JSON.parse(fix.dataset.fix)); toast("Added to fixed addresses below — click Save to keep it."); $("#dhcpform").scrollIntoView({behavior:"smooth"}) }
+});
+$("#dhcpform").addEventListener("submit", async e => {
+  e.preventDefault(); const f = e.target;
+  const statics = [...$("#statics").querySelectorAll("tr")].map(tr => Object.fromEntries([...tr.querySelectorAll("input")].map(i => [i.dataset.f, i.value.trim()]))).filter(h => h.mac || h.ip);
+  try {
+    await post("/api/dhcp", {range_start: f.range_start.value, range_end: f.range_end.value, lease_time: f.lease_time.value,
+      dns_mode: f.dns_mode.value, dns_servers: f.dns_servers.value, static_leases: statics});
+    $("#dhcp-saved").textContent = "Saved " + new Date().toLocaleTimeString(); toast("DHCP settings saved."); dhcpLoaded = false; refreshDhcp();
+  } catch (err) { toast("Error: " + err.message, true) }
+});
+
 /* ---------- settings ---------- */
 $("#showpsk").addEventListener("click", () => {const i = $("#wifi").psk; i.type = i.type === "password" ? "text" : "password"; $("#showpsk").textContent = i.type === "password" ? "Show" : "Hide"});
 $("#wifi").addEventListener("submit", async e => {
@@ -424,12 +525,13 @@ $("#f-level").addEventListener("change", e => {logFilter.level = e.target.value;
 $("#f-comp").addEventListener("change", e => {logFilter.comp = e.target.value; status && renderLogs()});
 $("#f-text").addEventListener("input", e => {logFilter.text = e.target.value; status && renderLogs()});
 
-const TABS = ["overview", "diagnostics", "health", "logs", "settings"];
+const TABS = ["overview", "diagnostics", "dhcp", "health", "logs", "settings"];
 const first = (location.hash || "").slice(1) || store.get("tab", "overview");
 showTab(TABS.includes(first) ? first : "overview");
 refreshStatus(); refreshLive(); setTimeout(refreshLive, 400); refreshActions();
 setInterval(refreshStatus, 3000);
 setInterval(refreshLive, 1000);
+setInterval(() => { if (!$("#tab-dhcp").hidden) refreshDhcp() }, 5000);
 setInterval(() => { if (!$("#tab-diagnostics").hidden || actions.some(a => a.status === "queued" || a.status === "running")) refreshActions() }, 2000);
 </script>
 </body>

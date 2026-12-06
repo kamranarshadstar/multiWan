@@ -261,3 +261,13 @@ def test_self_heal_restores_missing_rules(env):
     net.apply_ruleset = lambda wans, force=False: net.rulesets.append(["forced"]) or True
     fixed = r.self_heal()
     assert "nftables table was missing" in fixed and len(net.rulesets) == applied + 1
+
+
+def test_dhcp_settings_pushed_and_status_published(env):
+    r, db, clock, wifi, net, lan, _ = env()
+    run(r, clock, 2)
+    assert db.get_state("dhcp")["mode"] == "multiwan"
+    from multiwan.dhcp import validate_dhcp
+    db.set_dhcp_config(validate_dhcp({"lease_time": "1h"}, "192.168.50.254/24"))
+    run(r, clock, 1)
+    assert lan.dhcp["lease_time"] == "1h"
