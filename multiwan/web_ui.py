@@ -19,6 +19,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
+from .sysmon import SystemSampler, health_warnings
+from .updater import settings as update_settings, valid_window
 from .version import build_info
 from .config import valid_iface
 from .db import Database
@@ -51,6 +53,15 @@ def lan_clients(lan_iface: str, arp_path: str = "/proc/net/arp") -> list:
     return out
 
 
+SAMPLER = SystemSampler(disk_path="/var/lib/multiwan" if os.path.isdir("/var/lib/multiwan") else "/")
+
+
+def _system() -> dict:
+    s = SAMPLER.sample()
+    s["warnings"] = health_warnings(s)
+    return s
+
+
 def live_payload(db: Database, lan_iface: str, sysfs: str = SYSFS_NET, proc: str = "/proc") -> dict:
     """Cheap, per-second data: raw byte counters (the browser turns them into rates)."""
     ifaces = [a["iface"] for a in db.query("SELECT iface FROM adapters WHERE present=1")]
@@ -67,6 +78,7 @@ def live_payload(db: Database, lan_iface: str, sysfs: str = SYSFS_NET, proc: str
         "conntrack": read_counter(os.path.join(proc, "sys/net/netfilter/nf_conntrack_count")),
         "conntrack_max": read_counter(os.path.join(proc, "sys/net/netfilter/nf_conntrack_max")),
         "lan_clients": lan_clients(lan_iface, os.path.join(proc, "net/arp")),
+        "system": _system(),
     }
 MAX_BODY = 16 * 1024
 
@@ -97,6 +109,8 @@ def status_payload(db: Database, lan_iface: str = "") -> dict:
         "now": time.time(),
         "lan_iface": lan_iface,
         "build": BUILD,
+        "update": db.get_state("update", {}) or {},
+        "update_settings": update_settings(db),
         "wifi_config": {
             "ssid": cfg.get("ssid", ""),
             "psk_set": bool(cfg.get("psk")),
@@ -177,6 +191,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, self.db.recent_logs(limit, level or None))
         elif path.path == "/api/version":
             self._json(200, BUILD)
+        elif path.path == "/api/update":
+            self._json(200, {"status": self.db.get_state("update", {}) or {},
+                             "settings": update_settings(self.db), "build": BUILD})
         elif path.path == "/healthz":
             self._json(200, {"ok": True})
         else:
@@ -222,6 +239,14 @@ class Handler(BaseHTTPRequestHandler):
             self.db.set_dhcp_config(clean)
             self.db.log("info", "web_ui", f"LAN DHCP settings updated from {self.client_address[0]}")
             return self._json(200, {"ok": True, "settings": clean})
+        if path == "/api/update/settings":
+            auto, window = data.get("auto"), str(data.get("window", "")).strip()
+            if not isinstance(auto, bool) or not valid_window(window):
+                return self._json(400, {"error": "auto must be true/false; window like 03:00-05:00 or 'any'"})
+            s = dict(self.db.get_state("update_settings", {}) or {}, auto=auto, window=window or "any")
+            self.db.set_state("update_settings", s)
+            self.db.log("info", "web_ui", f"automatic updates {'on' if auto else 'off'}, window {s['window']}")
+            return self._json(200, {"ok": True, "settings": update_settings(self.db)})
         if path == "/api/actions":
             action, target = str(data.get("action", "")), str(data.get("target", ""))
             if target and target != "all" and not valid_iface(target):

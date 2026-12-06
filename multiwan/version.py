@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from typing import Dict
 
@@ -27,13 +28,27 @@ def _git(*args: str) -> str:
     return res.stdout.strip() if res.returncode == 0 else ""
 
 
+def public_https_url(url: str) -> str:
+    """Normalise a git remote to an anonymous https URL (credentials are dropped, never
+    stored). ``git@github.com:u/r.git`` -> ``https://github.com/u/r.git``; '' if unusable."""
+    url = (url or "").strip()
+    m = re.fullmatch(r"(?:ssh://)?git@([\w.-]+)[:/](.+)", url)
+    if m:
+        url = f"https://{m.group(1)}/{m.group(2)}"
+    m = re.fullmatch(r"https://(?:[^@/]+@)?([\w.-]+(?::\d+)?)/([\w.\-/]+?)/?", url)
+    if not m:
+        return ""
+    path = m.group(2)
+    return f"https://{m.group(1)}/{path}"
+
+
 def build_info(build_file: str = BUILD_FILE) -> Dict[str, object]:
     info: Dict[str, object] = {"version": __version__, "commit": "", "branch": "", "dirty": False,
-                               "commit_date": "", "installed_at": ""}
+                               "commit_date": "", "installed_at": "", "repo": ""}
     try:
         with open(build_file, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        info.update({k: data[k] for k in ("commit", "branch", "dirty", "commit_date", "installed_at") if k in data})
+        info.update({k: data[k] for k in ("commit", "branch", "dirty", "commit_date", "installed_at", "repo") if k in data})
         return info
     except (OSError, ValueError):
         pass
@@ -41,7 +56,8 @@ def build_info(build_file: str = BUILD_FILE) -> Dict[str, object]:
     if commit:
         info.update(commit=commit, branch=_git("rev-parse", "--abbrev-ref", "HEAD"),
                     dirty=bool(_git("status", "--porcelain", "--untracked-files=no")),
-                    commit_date=_git("log", "-1", "--format=%cI"))
+                    commit_date=_git("log", "-1", "--format=%cI"),
+                    repo=public_https_url(_git("remote", "get-url", "origin")))
     return info
 
 

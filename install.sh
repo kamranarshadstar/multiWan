@@ -24,7 +24,11 @@ say() { printf '\n==> %s\n' "$*"; }
 # ---------------------------------------------------------------- packages
 # Installed now, while this machine still has internet through its normal connection.
 say "Installing required packages"
-if command -v apt-get >/dev/null; then
+HAVE_ALL=1
+for c in python3 ip nft conntrack iw wpa_supplicant; do command -v "$c" >/dev/null || HAVE_ALL=0; done
+if [ "${MULTIWAN_AUTO_UPDATE:-0}" = 1 ] && [ "$HAVE_ALL" -eq 1 ]; then
+    echo "  automatic update: required packages already present"
+elif command -v apt-get >/dev/null; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -q
     apt-get install -y -q --no-install-recommends python3 iproute2 nftables conntrack iw \
@@ -57,10 +61,12 @@ g() { git -c 'safe.directory=*' -C "$SRC" "$@"; }
 COMMIT=$(g rev-parse --short HEAD 2>/dev/null || true)
 BRANCH=$(g rev-parse --abbrev-ref HEAD 2>/dev/null || true)
 CDATE=$(g log -1 --format=%cI 2>/dev/null || true)
+# where updates come from: an anonymous https URL (any credentials in the remote are dropped)
+REPO=$(PYTHONPATH=/opt/multiwan python3 -c 'import sys; from multiwan.updater import public_https_url as u; print(u(sys.argv[1]))' "$(g remote get-url origin 2>/dev/null || true)" 2>/dev/null || true)
 DIRTY=false
 [ -n "$COMMIT" ] && [ -n "$(g status --porcelain --untracked-files=no 2>/dev/null)" ] && DIRTY=true
-printf '{"commit": "%s", "branch": "%s", "dirty": %s, "commit_date": "%s", "installed_at": "%s"}\n' \
-    "$COMMIT" "$BRANCH" "$DIRTY" "$CDATE" "$(date -Iseconds)" > /opt/multiwan/multiwan/BUILD.json
+printf '{"commit": "%s", "branch": "%s", "dirty": %s, "commit_date": "%s", "installed_at": "%s", "repo": "%s"}\n' \
+    "$COMMIT" "$BRANCH" "$DIRTY" "$CDATE" "$(date -Iseconds)" "$REPO" > /opt/multiwan/multiwan/BUILD.json
 VERSION=$(PYTHONPATH=/opt/multiwan python3 -c 'from multiwan.version import build_info, version_string; print(version_string(build_info()))')
 say "Version $VERSION"
 if [ ! -f /etc/multiwan/multiwan.json ]; then
@@ -129,8 +135,12 @@ fi
 
 say "Enabling the multiwan service (starts on every boot)"
 install -m 0644 "$SRC/systemd/multiwan.service" /etc/systemd/system/multiwan.service
+install -m 0644 "$SRC/systemd/multiwan-update.service" /etc/systemd/system/multiwan-update.service
+install -m 0644 "$SRC/systemd/multiwan-update.timer" /etc/systemd/system/multiwan-update.timer
 systemctl daemon-reload
 systemctl enable multiwan.service >/dev/null
+systemctl enable --now multiwan-update.timer >/dev/null 2>&1 || true
+echo "  Automatic updates from ${REPO:-GitHub}: checked hourly, installed 03:00-05:00 (change in Settings)"
 [ "$NO_START" -eq 1 ] && { echo "Installed. Start with: systemctl start multiwan"; exit 0; }
 
 systemctl restart multiwan.service

@@ -34,6 +34,7 @@ from .bootstrap import Bootstrap, allow_wan_forward, open_lan_tcp_port, persist_
 from .config import Config, load_config
 from .balancer import (MIN_REWEIGHT_SEC, TrafficMeter, capacity_mbps, quantize, significant_change,
                        spare_mbps)
+from .updater import NOW_FLAG as UPDATE_NOW_FLAG
 from .version import build_info, version_string
 from .diagnostics import adapter_diagnostics, summarize, system_diagnostics
 from .db import Database, DbLogger
@@ -659,6 +660,9 @@ class Router:
                     self._start_diagnostics(act["id"], target)
                     busy = ("diagnose",)
                     continue
+                if name in ("update_check", "update_install"):
+                    self.db.finish_action(act["id"], *self.start_update(name == "update_install"))
+                    continue
                 if name == "reapply":
                     self.db.finish_action(act["id"], True, self.reapply_network("requested from the Web UI"))
                     continue
@@ -682,6 +686,21 @@ class Router:
                                           f"{a.iface} will rotate its MAC as soon as no other adapter is rotating")
             except Exception as exc:
                 self.db.finish_action(act["id"], False, f"error: {exc!r}")
+
+    def start_update(self, install: bool) -> tuple:
+        """Hand over to multiwan-update.service: a separate unit, so it survives this
+        daemon being restarted by the install it performs."""
+        if self.r.dry_run or not self.r.which("systemctl"):
+            return False, "updates need systemd"
+        if install:
+            with open(UPDATE_NOW_FLAG, "w") as fh:
+                fh.write(str(time.time()))
+        res = self.r.run(["systemctl", "start", "--no-block", "multiwan-update.service"], timeout=15)
+        if not res.ok:
+            return False, f"could not start the updater: {(res.err or res.out).strip()[:200]}"
+        self.log.info("update " + ("install" if install else "check") + " requested from the Web UI")
+        return True, ("installing the update if one is available; the Wi-Fi uplinks restart for ~30 s"
+                      if install else "checking GitHub for updates")
 
     def _start_diagnostics(self, action_id: int, target: str) -> None:
         snaps = []

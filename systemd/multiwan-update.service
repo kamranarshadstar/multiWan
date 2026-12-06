@@ -1,0 +1,13 @@
+[Unit]
+Description=MultiWAN automatic update from GitHub (verify, install, roll back on failure)
+Documentation=file:///opt/multiwan/README.md
+After=network-online.target multiwan.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PYTHONPATH=/opt/multiwan
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m multiwan.updater
+TimeoutStartSec=30min
+Nice=10

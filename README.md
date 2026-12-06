@@ -205,3 +205,16 @@ UI's bind guard, CSRF protection and password masking.
   edits. Changes per version are in `CHANGELOG.md`. To release: bump `__version__` in
   `multiwan/__init__.py` and `version` in `pyproject.toml`, add a CHANGELOG entry, commit,
   then `git tag vX.Y.Z && git push origin main --tags`.
+- **Automatic updates.** `multiwan-update.timer` checks GitHub every hour (the repository
+  `install.sh` was run from, branch `main`, over anonymous HTTPS; credentials in the git
+  remote are never stored). A newer commit is downloaded to `/var/lib/multiwan/src`,
+  checked (compiles, imports, test suite if pytest is installed), installed with its own
+  `install.sh` during the update window (default 03:00-05:00, because the Wi-Fi uplinks
+  restart for ~30 s), then verified: the service must stay up and the Web UI must report
+  the new commit. Otherwise the previous version is restored and that commit is not tried
+  again. Only forward updates are installed: a build from commits that are not on GitHub
+  is left alone. Settings → Version & updates has the status, an on/off switch, the window,
+  and "Check now" / "Install update now". Log: `/var/lib/multiwan/update.log` and
+  `journalctl -u multiwan-update`. Run by hand: `sudo systemctl start multiwan-update`.
+  Anyone who can push to `main` on GitHub can change what runs on the router (as root),
+  so protect that account with two-factor authentication.

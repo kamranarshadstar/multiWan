@@ -69,6 +69,13 @@ svg.spark{display:block;width:100%;height:46px;margin-top:6px}
 .kv{display:grid;grid-template-columns:112px minmax(0,1fr);gap:5px 10px;padding:12px 16px;font-size:13px}
 .kv>span:nth-child(odd){color:var(--mut)}
 .kv>span{overflow-wrap:anywhere}
+.sysm{display:grid;grid-template-columns:120px minmax(0,1fr) 170px;align-items:center;gap:10px;padding:6px 16px;font-size:13px;font-variant-numeric:tabular-nums}
+.sysm .bar i{background:var(--ok)} .sysm.warn .bar i{background:var(--warn)} .sysm.fail .bar i{background:var(--fail)}
+.sysm .v{text-align:right;white-space:nowrap}
+.syswarn{margin:8px 16px 0;padding:8px 12px;border-radius:8px;background:var(--soft);color:var(--warn);font-size:13px}
+.upd-new{color:var(--acc);font-weight:600}
+.changes{margin:6px 0 0;padding-left:18px;font-size:12.5px;max-height:160px;overflow:auto}
+@media (max-width:640px){.sysm{grid-template-columns:84px minmax(0,1fr) 120px}}
 .mini{height:6px;border-radius:3px;background:var(--soft);overflow:hidden;margin-top:4px;max-width:180px}
 .mini i{display:block;height:100%;background:var(--acc)}
 .acts{margin-top:auto;padding:10px 16px 14px;display:flex;gap:8px;flex-wrap:wrap;border-top:1px solid var(--line)}
@@ -145,6 +152,11 @@ details.rep summary::-webkit-details-marker{display:none}
       </div>
       <table class="tbl"><colgroup><col style="width:40%"><col></colgroup>
         <thead><tr><th>Device IP</th><th>MAC address</th></tr></thead><tbody id="lan-clients"></tbody></table>
+    </div>
+    <div class="card">
+      <div class="pad row between"><h2>Router health</h2><span class="mut" id="sys-sum"></span></div>
+      <div id="sys-warn"></div>
+      <div id="sys" style="padding-bottom:12px"><div class="pad mut">Loading…</div></div>
     </div>
   </section>
 
@@ -245,8 +257,20 @@ details.rep summary::-webkit-details-marker{display:none}
       <div class="row" style="margin-top:20px"><button class="primary" type="submit">Save &amp; reconnect adapters</button><span class="help" id="saved"></span></div>
     </form>
     <div class="card pad">
-      <h2 style="margin-bottom:10px">About this installation</h2>
+      <h2 style="margin-bottom:10px">Version &amp; updates</h2>
       <div class="kv" id="about"></div>
+      <div class="kv" id="upd" style="padding-top:0"></div>
+      <form id="updform" class="row" style="padding:4px 16px 0;gap:14px">
+        <label class="check"><input type="checkbox" name="auto"> Install updates automatically</label>
+        <label class="row" style="gap:6px">between <input name="window" style="width:120px" placeholder="03:00-05:00"></label>
+        <button type="submit">Save</button>
+        <span class="spacer"></span>
+        <button type="button" id="upd-check">Check now</button>
+        <button type="button" class="primary" id="upd-install" hidden>Install update now</button>
+      </form>
+      <div class="help" style="padding:8px 16px 0">Updates come from GitHub (branch main). Each one is tested before it is installed and
+        rolled back automatically if MultiWAN does not come back healthy. Installing restarts the Wi-Fi uplinks (about 30 s without
+        internet), so automatic installs wait for the time window. Use "any" for no window.</div>
     </div>
   </section>
 </main>
@@ -325,9 +349,36 @@ async function refreshLive(){
   }
   $("#t-ct").textContent = d.conntrack_max ? `${d.conntrack}` : "—";
   $("#t-lan").textContent = d.lan_clients.length;
+  paintSystem(d.system);
   $("#lan-clients").innerHTML = d.lan_clients.length ? d.lan_clients.map(c => `<tr><td class="mono">${esc(c.ip)}</td><td class="mono">${esc(c.mac)}</td></tr>`).join("")
     : `<tr><td colspan="2" class="mut">No devices seen on the Ethernet port.</td></tr>`;
   paintLive();
+}
+/* ---------- router health ---------- */
+const lvl = (v, warn, fail) => v == null ? "" : v >= fail ? "fail" : v >= warn ? "warn" : "";
+const dur = s => { if (s == null) return "—"; const d = Math.floor(s/86400), h = Math.floor(s%86400/3600), m = Math.floor(s%3600/60);
+  return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min` };
+function sysRow(label, pct, value, cls){
+  const w = pct == null ? 0 : Math.max(0, Math.min(100, pct));
+  return `<div class="sysm ${cls || ""}"><span class="mut">${label}</span><div class="bar"><i style="width:${w.toFixed(1)}%"></i></div><span class="v">${value}</span></div>`;
+}
+function paintSystem(x){
+  if (!x) return;
+  const m = x.mem || {}, dk = x.disk || {}, pw = x.power || {};
+  const memPct = m.total ? 100*m.used/m.total : null, diskPct = dk.total ? 100*(dk.total - dk.free)/dk.total : null;
+  const loadPct = x.load && x.load.length ? 100*x.load[0]/(x.cpus || 1) : null;
+  let h = sysRow("CPU", x.cpu_pct, x.cpu_pct == null ? "—" : `${x.cpu_pct.toFixed(0)}% of ${x.cpus} cores`, lvl(x.cpu_pct, 70, 90));
+  h += sysRow("Memory", memPct, m.total ? `${fmtBytes(m.used)} / ${fmtBytes(m.total)}` : "—", lvl(memPct, 80, 90));
+  if (x.temp_c != null) h += sysRow("CPU temperature", x.temp_c, `${x.temp_c.toFixed(0)} °C`, lvl(x.temp_c, 75, 85));
+  h += sysRow("Load (1 min)", loadPct, x.load && x.load.length ? x.load.map(v => v.toFixed(2)).join(" · ") : "—", lvl(loadPct, 80, 100));
+  h += sysRow("Disk", diskPct, dk.total ? `${fmtBytes(dk.free)} free of ${fmtBytes(dk.total)}` : "—", lvl(diskPct, 90, 97));
+  if (m.swap_total) h += sysRow("Swap", 100*m.swap_used/m.swap_total, `${fmtBytes(m.swap_used)} / ${fmtBytes(m.swap_total)}`, lvl(100*m.swap_used/m.swap_total, 50, 80));
+  if (pw.battery_pct != null) h += sysRow(pw.ac_online === false ? "Battery (in use!)" : "Battery", pw.battery_pct,
+      `${pw.battery_pct}% · ${pw.ac_online === false ? "on battery" : "mains power"}`, pw.ac_online === false ? (pw.battery_pct < 30 ? "fail" : "warn") : "");
+  $("#sys").innerHTML = h;
+  $("#sys-sum").textContent = "up " + dur(x.uptime_sec);
+  const w = x.warnings || [];
+  $("#sys-warn").innerHTML = w.length ? `<div class="syswarn">⚠ ${w.map(esc).join(" · ")}</div>` : "";
 }
 function paintLive(){
   if (!status) return;
@@ -458,9 +509,45 @@ function renderVersion(){
     <span>Branch</span><span class="mono">${esc(b.branch || "—")}</span>
     <span>Commit date</span><span>${esc(when(b.commit_date))}</span>
     <span>Installed</span><span>${esc(when(b.installed_at))}</span>`;
-  if (renderVersion.seen && renderVersion.seen !== short) toast(`MultiWAN updated to ${short}; reload the page to get the new interface.`);
+  renderUpdate(status.update || {}, b);
+  if (renderVersion.seen && renderVersion.seen !== short) { toast(`MultiWAN updated to ${short}; reloading…`); setTimeout(() => location.reload(), 2500) }
   renderVersion.seen = short;
 }
+const UPD_TEXT = {up_to_date: ["s-ok", "Up to date"], available: ["s-info", "Update available"], installing: ["s-warn", "Installing…"],
+  updated: ["s-ok", "Updated"], rolled_back: ["s-fail", "Update failed, rolled back"], rejected: ["s-fail", "Update rejected by checks"],
+  blocked: ["s-warn", "Waiting for a newer version"], ahead: ["s-info", "Newer than GitHub"], error: ["s-warn", "Could not check"]};
+function renderUpdate(u, b){
+  const [cls, label] = UPD_TEXT[u.result] || ["s-info", u.last_check ? u.result : "Not checked yet"];
+  const latest = u.latest_version ? `v${esc(u.latest_version)} <span class="mono">(${esc(u.latest_commit)})</span>` : "—";
+  $("#upd").innerHTML = `
+    <span>Updates</span><span><span class="pill ${cls}">${u.checking ? "checking…" : esc(label)}</span></span>
+    <span>Latest on GitHub</span><span>${latest}</span>
+    <span>Last check</span><span>${u.last_check ? ago(u.last_check) : "—"}${u.repo ? ` · <span class="mono mut">${esc(u.repo.replace(/^https:\/\//, ""))}</span>` : ""}</span>
+    <span>Details</span><span>${esc(u.message || "the router checks GitHub every hour")}</span>
+    ${u.changes && u.changes.length ? `<span>What's new</span><span><ul class="changes">${u.changes.map(c => `<li>${esc(c)}</li>`).join("")}</ul></span>` : ""}`;
+  $("#upd-install").hidden = !u.available;
+  const v = $("#ver");
+  if (u.available && !v.querySelector(".upd-new")) v.insertAdjacentHTML("beforeend", ` <span class="upd-new">· update available</span>`);
+  if (!updFormLoaded && status.update_settings) {
+    const f = $("#updform"); f.auto.checked = !!status.update_settings.auto; f.window.value = status.update_settings.window || "";
+    updFormLoaded = true;
+  }
+}
+let updFormLoaded = false;
+$("#updform").addEventListener("submit", async ev => {
+  ev.preventDefault(); const f = ev.target;
+  try { await post("/api/update/settings", {auto: f.auto.checked, window: f.window.value.trim() || "any"}); toast("Update settings saved") }
+  catch (e) { toast(e.message, true) }
+});
+$("#upd-check").addEventListener("click", async () => {
+  try { await post("/api/actions", {action: "update_check"}); toast("Checking GitHub for updates…"); setTimeout(refreshStatus, 6000) }
+  catch (e) { toast(e.message, true) }
+});
+$("#upd-install").addEventListener("click", async () => {
+  if (!confirm("Install the update now? The Wi-Fi uplinks restart: about 30 seconds without internet. It is rolled back automatically if it fails.")) return;
+  try { await post("/api/actions", {action: "update_install"}); toast("Installing the update; this page reloads when it is done") }
+  catch (e) { toast(e.message, true) }
+});
 async function refreshStatus(){
   try { status = await (await fetch("/api/status")).json(); render() }
   catch (e) { const ov = $("#overall"); ov.className = "pill s-fail"; ov.textContent = "router unreachable" }

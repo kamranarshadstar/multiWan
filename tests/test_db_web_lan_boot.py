@@ -199,3 +199,24 @@ def test_web_ui_reports_version(db, server):
     assert st == 200 and json.loads(data)["version"] == multiwan.__version__
     st, data = _req(server, "GET", "/api/status")
     assert json.loads(data)["build"]["version"] == multiwan.__version__
+
+
+def test_update_settings_api(db, server):
+    hdr = {"Content-Type": "application/json", "X-Requested-With": "multiwan"}
+    st, _ = _req(server, "POST", "/api/update/settings", {"auto": False, "window": "02:00-04:00"}, hdr)
+    assert st == 200
+    st, data = _req(server, "GET", "/api/update")
+    js = json.loads(data)
+    assert js["settings"]["auto"] is False and js["settings"]["window"] == "02:00-04:00"
+    st, _ = _req(server, "POST", "/api/update/settings", {"auto": True, "window": "soon"}, hdr)
+    assert st == 400
+    st, _ = _req(server, "POST", "/api/update/settings", {"auto": True, "window": "any"})  # no CSRF header
+    assert st == 403
+    st, _ = _req(server, "POST", "/api/actions", {"action": "update_install"}, hdr)
+    assert st == 200
+
+
+def test_live_includes_router_health(db, server):
+    st, data = _req(server, "GET", "/api/live")
+    sysinfo = json.loads(data)["system"]
+    assert sysinfo["mem"]["total"] > 0 and "warnings" in sysinfo and sysinfo["cpus"] >= 1

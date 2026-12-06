@@ -4,6 +4,16 @@ The running version is shown in the Web UI header and under Settings → About t
 installation. The version number is in `multiwan/__init__.py` and `pyproject.toml`
 (kept equal by a test); `install.sh` also records the exact git commit it installed.
 
+## 0.6.0 (2026-12-07)
+- Router health card on the Overview: CPU, memory, CPU temperature, load, disk, swap,
+  battery / mains power and uptime, with warnings (memory > 90 %, > 85 °C, disk almost
+  full, running on battery).
+- Automatic updates from GitHub (`multiwan-update.timer`, hourly): forward-only, the new
+  version is compiled, imported and tested before install, installed inside a time window
+  (default 03:00-05:00), verified, and rolled back automatically if it does not come up
+  healthy. Settings → Version & updates: status, what's new, on/off, window, Check now,
+  Install update now.
+
 ## 0.5.0 (2026-12-06)
 - Version shown on the dashboard (header badge, Settings → About, `/api/version`) and
   in the log at start-up; the installer records the git commit, branch and install time.
