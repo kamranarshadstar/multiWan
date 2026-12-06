@@ -143,6 +143,7 @@ class Router:
         self.restart_requested = False
         self.nm_persist: Optional[Callable[[List[str]], object]] = None
         self._nm_names: set = set()
+        self._host_dns: Dict[str, tuple] = {}
 
     # ------------------------------------------------------------------ utils
     def _default_health(self, a: Adapter) -> bool:
@@ -467,6 +468,26 @@ class Router:
             if a.state == ACTIVE and a.lease:
                 dns += [d for d in a.lease.dns if d not in dns]
         self.lan.set_upstream_dns(dns)
+        self.sync_host_dns()
+
+    def sync_host_dns(self) -> None:
+        """Give the router machine itself working DNS through systemd-resolved: each active
+        WAN link gets its lease's DNS servers (or fallback_dns) and the catch-all domain."""
+        if self.r.dry_run or not self.r.which("resolvectl"):
+            return
+        want: Dict[str, tuple] = {}
+        for a in self.adapters.values():
+            if a.state == ACTIVE and a.lease:
+                want[a.iface] = tuple(a.lease.dns or self.cfg.fallback_dns)
+        for iface in [i for i in self._host_dns if i not in want]:
+            if iface in self.adapters:
+                self.r.run(["resolvectl", "revert", iface], timeout=5)
+            del self._host_dns[iface]
+        for iface, servers in want.items():
+            if self._host_dns.get(iface) != servers:
+                self.r.run(["resolvectl", "dns", iface, *servers], timeout=5)
+                self.r.run(["resolvectl", "domain", iface, "~."], timeout=5)
+                self._host_dns[iface] = servers
 
     # -------------------------------------------------------------- metrics
     def refresh_metrics(self, now: float) -> None:

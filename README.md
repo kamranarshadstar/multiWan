@@ -81,6 +81,13 @@ That's all. The installer:
 - enables the service so it starts on every boot;
 - prints the Ethernet port and the Web UI address it chose.
 
+To go back to normal laptop Wi-Fi (stops the router and hands the interfaces back to
+NetworkManager):
+
+```bash
+sudo ./restore-wifi.sh
+```
+
 Nothing needs editing. The Ethernet LAN port is **detected automatically** (`"lan_iface": "auto"`):
 - It only considers physical wired ports, so Wi-Fi, Docker, bridges, VPNs and other virtual interfaces are ignored.
 - It prefers the port with a cable plugged in and remembers its choice, so a reboot keeps the same port.

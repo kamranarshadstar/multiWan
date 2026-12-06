@@ -185,3 +185,18 @@ def test_single_adapter_still_rotates(env):
     mac = r.adapters["wlan0"].mac
     run(r, clock, 700)
     assert r.adapters["wlan0"].mac != mac
+
+
+def test_router_machine_gets_dns_via_resolved(env):
+    r, db, clock, wifi, net, lan, _ = env()
+    r.r = type(r.r)(which={"resolvectl"})
+    run(r, clock, 6)
+    cmds = [c for c in r.r.history if c[0] == "resolvectl"]
+    assert ["resolvectl", "dns", "wlan0", "192.168.1.1"] in cmds
+    assert ["resolvectl", "domain", "wlan1", "~."] in cmds
+    n = len(cmds)
+    run(r, clock, 3)
+    assert len([c for c in r.r.history if c[0] == "resolvectl"]) == n  # idempotent
+    wifi.ifaces.remove("wlan0")
+    run(r, clock, 2)
+    assert "wlan0" not in r._host_dns
