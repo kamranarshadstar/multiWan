@@ -29,7 +29,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
-from .bootstrap import Bootstrap, persist_firewalld_zone, persist_nm_unmanaged
+from .bootstrap import Bootstrap, open_lan_tcp_port, persist_firewalld_zone, persist_nm_unmanaged
 from .config import Config, load_config
 from .db import Database, DbLogger
 from .lan_manager import (LanManager, choose_lan_cidr, detect_lan_iface, ethernet_candidates,
@@ -710,6 +710,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     zone = persist_firewalld_zone(cfg.lan_iface, runner, DbLogger(db, "bootstrap"))
     if zone:
         db.set_build_check("firewalld_zone", "ok", f"{cfg.lan_iface} in zone '{zone}' (permanent)")
+    fw = open_lan_tcp_port(cfg.lan_iface, cfg.lan_ip, cfg.ui_port, runner, DbLogger(db, "bootstrap"))
+    if fw:
+        db.set_build_check("web_ui_firewall", "ok", f"port {cfg.ui_port}/tcp allowed from {cfg.lan_iface} ({', '.join(fw)})")
 
     lan = LanManager(cfg, runner, DbLogger(db, "lan"))
     lan.configure_interface()

@@ -284,3 +284,34 @@ def persist_firewalld_zone(iface: str, runner: Runner, log) -> str:
     else:
         log.warning(f"firewalld: could not save {iface} in zone '{zone}': {(res.err or res.out).strip()}")
     return zone
+
+
+def open_lan_tcp_port(iface: str, ip: str, port: int, runner: Runner, log) -> List[str]:
+    """Allow the Web UI port from the LAN port only, in firewalld (the LAN port's zone, runtime
+    and permanent) and ufw, when they are active. Returns where it was opened."""
+    opened: List[str] = []
+    if runner.dry_run:
+        return opened
+    spec = f"{port}/tcp"
+    if runner.which("firewall-cmd") and runner.run(["firewall-cmd", "--state"], timeout=10).out.strip() == "running":
+        zone = runner.run(["firewall-cmd", f"--get-zone-of-interface={iface}"], timeout=10).out.strip()
+        if zone and zone != "no zone":
+            for perm in ([], ["--permanent"]):
+                q = runner.run(["firewall-cmd", *perm, f"--zone={zone}", f"--query-port={spec}"], timeout=10)
+                if q.out.strip() != "yes":
+                    res = runner.run(["firewall-cmd", *perm, f"--zone={zone}", f"--add-port={spec}"], timeout=15)
+                    if not res.ok:
+                        log.warning(f"firewalld: could not open {spec} in zone '{zone}': {(res.err or res.out).strip()}")
+            opened.append(f"firewalld zone '{zone}'")
+        else:
+            log.warning(f"firewalld is running but {iface} has no zone; Web UI port {spec} may be blocked")
+    if runner.which("ufw") and "Status: active" in runner.run(["ufw", "status"], timeout=10).out:
+        res = runner.run(["ufw", "allow", "in", "on", iface, "to", ip, "port", str(port), "proto", "tcp",
+                          "comment", "multiwan web ui"], timeout=15)
+        if res.ok:
+            opened.append("ufw")
+        else:
+            log.warning(f"ufw: could not allow {spec} on {iface}: {(res.err or res.out).strip()}")
+    if opened:
+        log.info(f"Web UI port {spec} allowed from {iface} in {', '.join(opened)}")
+    return opened

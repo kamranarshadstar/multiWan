@@ -234,3 +234,26 @@ def test_firewalld_zone_is_made_permanent():
     r2 = FwRunner(permanent="enp0s25\n")
     persist_firewalld_zone("enp0s25", r2, NullLog())
     assert not any("--change-interface=enp0s25" in c for c in r2.history)
+
+
+class FwUfwRunner(FwRunner):
+    def run(self, args, input=None, timeout=30):
+        from multiwan.util import CmdResult
+        if args[0] == "ufw":
+            self.history.append(list(args))
+            return CmdResult(0, "Status: active\n" if args[1] == "status" else "Rule added\n", "")
+        if any("--query-port" in a for a in args):
+            self.history.append(list(args))
+            return CmdResult(1, "no\n", "")
+        return super().run(args, input, timeout)
+
+
+def test_web_ui_port_opened_in_firewalld_and_ufw():
+    from multiwan.bootstrap import open_lan_tcp_port
+    r = FwUfwRunner()
+    r._which |= {"ufw"}
+    assert open_lan_tcp_port("enp0s25", "192.168.50.254", 8080, r, NullLog()) == ["firewalld zone 'lan'", "ufw"]
+    assert ["firewall-cmd", "--zone=lan", "--add-port=8080/tcp"] in r.history
+    assert ["firewall-cmd", "--permanent", "--zone=lan", "--add-port=8080/tcp"] in r.history
+    assert ["ufw", "allow", "in", "on", "enp0s25", "to", "192.168.50.254", "port", "8080", "proto", "tcp",
+            "comment", "multiwan web ui"] in r.history
