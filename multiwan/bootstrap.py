@@ -315,3 +315,29 @@ def open_lan_tcp_port(iface: str, ip: str, port: int, runner: Runner, log) -> Li
     if opened:
         log.info(f"Web UI port {spec} allowed from {iface} in {', '.join(opened)}")
     return opened
+
+
+def allow_wan_forward(lan: str, wan: str, runner: Runner, log) -> List[str]:
+    """Let LAN traffic be forwarded out of one WAN adapter through host firewalls that default
+    to dropping forwarded traffic (ufw's route policy, Docker's FORWARD DROP). Idempotent."""
+    done: List[str] = []
+    if runner.dry_run:
+        return done
+    if runner.which("ufw") and "Status: active" in runner.run(["ufw", "status"], timeout=10).out:
+        res = runner.run(["ufw", "route", "allow", "in", "on", lan, "out", "on", wan, "comment", "multiwan"],
+                         timeout=15)
+        if res.ok:
+            done.append("ufw")
+        else:
+            log.warning(f"ufw: could not allow forwarding {lan} -> {wan}: {(res.err or res.out).strip()}")
+    if runner.which("iptables") and runner.run(["iptables", "-n", "-L", "DOCKER-USER"], timeout=10).ok:
+        for rule in (["-i", wan, "-o", lan, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"],
+                     ["-i", lan, "-o", wan, "-j", "ACCEPT"]):
+            if not runner.run(["iptables", "-C", "DOCKER-USER", *rule], timeout=10).ok:
+                res = runner.run(["iptables", "-I", "DOCKER-USER", *rule], timeout=10)
+                if not res.ok:
+                    log.warning(f"iptables DOCKER-USER: {(res.err or res.out).strip()}")
+        done.append("docker")
+    if done:
+        log.info(f"forwarding {lan} -> {wan} allowed in {', '.join(done)}")
+    return done

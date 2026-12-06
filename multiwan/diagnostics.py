@@ -76,8 +76,18 @@ def ping(runner: Runner, args: List[str]) -> Dict[str, Optional[float]]:
             "loss": float(loss.group(1)) if loss else None, "err": (res.err or res.out).strip()[-200:]}
 
 
+def forward_blocks(runner: Runner, lan_iface: str, iface: str, minutes: int = 10) -> Optional[int]:
+    """Count host-firewall (ufw/iptables LOG) drops of LAN -> ``iface`` forwarding in the kernel log."""
+    res = runner.run(["journalctl", "-k", "-q", "-o", "cat", "--no-pager", "--since", f"-{minutes}min"], timeout=10)
+    if not res.ok:
+        return None
+    return sum(1 for line in res.out.splitlines()
+               if "BLOCK" in line and f"IN={lan_iface} " in line and f"OUT={iface} " in line)
+
+
 def adapter_diagnostics(info: Dict[str, object], runner: Runner, wpa_state: Callable[[str], str],
-                        route_ok: Callable[[], bool], health_targets: List[str]) -> List[Dict[str, object]]:
+                        route_ok: Callable[[], bool], health_targets: List[str],
+                        lan_iface: str = "") -> List[Dict[str, object]]:
     """``info`` is a snapshot: iface, state, ipv4, gateway, dns (list), signal_dbm, freq_mhz, driver."""
     iface = str(info["iface"])
     ip, gw = str(info.get("ipv4") or ""), str(info.get("gateway") or "")
@@ -117,6 +127,18 @@ def adapter_diagnostics(info: Dict[str, object], runner: Runner, wpa_state: Call
     else:
         out.append(step("Gateway reachable", "warn", f"no ping reply from {gw}",
                         hint="Some access points do not answer ping; continue with the next tests."))
+
+    if lan_iface:
+        n = forward_blocks(runner, lan_iface, iface)
+        if n is None:
+            out.append(step("LAN forwarding", "skip", "kernel log not readable"))
+        elif n:
+            out.append(step("LAN forwarding", "fail",
+                            f"host firewall dropped {n} LAN connection(s) to {iface} in the last 10 min",
+                            hint="ufw/Docker block forwarding to this adapter. Use 'Re-apply network rules'; "
+                                 "MultiWAN then adds 'ufw route allow' and DOCKER-USER rules for it."))
+        else:
+            out.append(step("LAN forwarding", "ok", f"no host-firewall drops {lan_iface} -> {iface}"))
 
     tcp_ok = False
     for t in health_targets:

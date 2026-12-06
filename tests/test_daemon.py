@@ -238,7 +238,7 @@ def test_actions_reconnect_rotate_and_reapply(env):
 
 def test_diagnostics_action_runs_in_background(env, monkeypatch):
     import multiwan.daemon as d
-    monkeypatch.setattr(d, "adapter_diagnostics", lambda info, *a: [{"name": "x", "status": "ok", "detail": "",
+    monkeypatch.setattr(d, "adapter_diagnostics", lambda info, *a, **k: [{"name": "x", "status": "ok", "detail": "",
                                                                        "ms": 0, "hint": ""}])
     monkeypatch.setattr(d, "system_diagnostics", lambda *a, **k: [{"name": "y", "status": "warn", "detail": "",
                                                                     "ms": 0, "hint": ""}])

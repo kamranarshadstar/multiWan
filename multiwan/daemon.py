@@ -30,7 +30,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
-from .bootstrap import Bootstrap, open_lan_tcp_port, persist_firewalld_zone, persist_nm_unmanaged
+from .bootstrap import Bootstrap, allow_wan_forward, open_lan_tcp_port, persist_firewalld_zone, persist_nm_unmanaged
 from .config import Config, load_config
 from .diagnostics import adapter_diagnostics, summarize, system_diagnostics
 from .db import Database, DbLogger
@@ -154,6 +154,8 @@ class Router:
         self._diag_thread: Optional[threading.Thread] = None
         self._build_rounds = 0
         self.repairs = 0
+        self.allow_forward: Optional[Callable[[str], object]] = None
+        self._forward_ok: set = set()
         self._dhcp_updated: Optional[float] = None
         self._dhcp_state = ""
 
@@ -585,6 +587,15 @@ class Router:
             bootstrap.check_sysctls()
         db.prune_logs()
 
+    def ensure_forwarding(self, force: bool = False) -> None:
+        """Open host firewalls (ufw, Docker) for LAN -> each WAN adapter, once per adapter."""
+        if self.allow_forward is None:
+            return
+        for iface in self.adapters:
+            if force or iface not in self._forward_ok:
+                self.allow_forward(iface)
+                self._forward_ok.add(iface)
+
     # ------------------------------------------------------------------ DHCP
     def sync_dhcp(self) -> None:
         """Push DHCP settings saved in the Web UI to dnsmasq; publish what serves DHCP."""
@@ -656,7 +667,8 @@ class Router:
                                                           db_path=cfg.db_path)
                 for info, spec in snaps:
                     steps = adapter_diagnostics(info, self.r, self.wifi.wpa_state,
-                                                lambda spec=spec: self.net.route_ok(spec), cfg.health_targets)
+                                                lambda spec=spec: self.net.route_ok(spec), cfg.health_targets,
+                                                lan_iface=cfg.lan_iface)
                     report["adapters"].append({"iface": info["iface"], "status": summarize(steps), "steps": steps})
                 parts = [s for a in report["adapters"] for s in a["steps"]] + list(report.get("system", []))
                 report["status"] = summarize(parts)
@@ -684,6 +696,7 @@ class Router:
             self.lan.configure_interface()
         if self.open_ui_port:
             self.open_ui_port()
+        self.ensure_forwarding(force=True)
         self.log.info(f"network rules re-applied ({why})")
         return "sysctls, ip rules, nftables, per-WAN routes and LAN address re-applied" + \
             (f"; {', '.join(done)}" if done else "")
@@ -707,8 +720,10 @@ class Router:
             self.bootstrap.apply_sysctls()
             fixed.append("IPv4 forwarding was off")
         self._build_rounds += 1
-        if self.open_ui_port and self._build_rounds % FIREWALL_RECHECK_EVERY == 0:
-            self.open_ui_port()
+        if self._build_rounds % FIREWALL_RECHECK_EVERY == 0:
+            if self.open_ui_port:
+                self.open_ui_port()
+            self.ensure_forwarding(force=True)
         for f in fixed:
             self.log.warning(f"self-repair: {f}; fixed")
         self.repairs += len(fixed)
@@ -767,6 +782,7 @@ class Router:
             self.load_wifi_config()
             self.check_lan(now)
             self.hotplug()
+            self.ensure_forwarding()
             self.persist_nm()
             self.process_actions(now)
             self.schedule_rotation(now)
@@ -869,6 +885,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     router = Router(cfg, db, runner, wifi, net, lan, log)
     router.lan_auto = lan_auto
     router.bootstrap = boot
+    router.allow_forward = lambda wan: allow_wan_forward(cfg.lan_iface, wan, runner, DbLogger(db, "bootstrap"))
     router.open_ui_port = lambda: open_lan_tcp_port(cfg.lan_iface, cfg.lan_ip, cfg.ui_port, runner,
                                                     DbLogger(db, "bootstrap"))
     router.nm_persist = lambda names: persist_nm_unmanaged(names, runner, DbLogger(db, "bootstrap"))

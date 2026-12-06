@@ -79,6 +79,9 @@ def _q(iface: str) -> str:
     return f'"{iface}"'
 
 
+PRIVATE_RANGES = "10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16"
+
+
 def build_ruleset(lan_iface: str, lan_cidr: str, wans: Iterable[WanSpec]) -> str:
     """Return a complete, atomic nft script for the multiwan table."""
     wans = sorted(wans, key=lambda w: w.slot)
@@ -148,6 +151,12 @@ def build_ruleset(lan_iface: str, lan_cidr: str, wans: Iterable[WanSpec]) -> str
     a("    drop")
     a("  }")
     a("")
+    # ---- forwarded packets leave with a host's TTL (64), not 63 --------
+    a("  chain ttl_out {")
+    a("    type filter hook postrouting priority mangle; policy accept;")
+    a("    oifname @wan_ifs ip ttl set 64")
+    a("  }")
+    a("")
     # ---- firewall -------------------------------------------------------
     a("  chain input {")
     a("    type filter hook input priority filter; policy accept;")
@@ -162,6 +171,8 @@ def build_ruleset(lan_iface: str, lan_cidr: str, wans: Iterable[WanSpec]) -> str
     a("    oifname @wan_ifs tcp flags syn tcp option maxseg size set rt mtu")
     a("    ct state established,related accept")
     a("    ct state invalid drop")
+    # LAN devices must not reach the Wi-Fi networks' own hosts or other private ranges
+    a(f"    iifname {lan} oifname @wan_ifs ip daddr {{ {PRIVATE_RANGES} }} drop")
     a(f"    iifname {lan} oifname @wan_ifs accept")
     a("  }")
     a("}")

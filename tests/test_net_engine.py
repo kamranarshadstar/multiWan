@@ -70,3 +70,11 @@ def test_route_batch():
     assert "route add default via 192.168.1.1 dev wlx00c0ca1234 src 192.168.1.21 table 200" in b
     assert "rule add priority 1002 fwmark 200 lookup 200" in b
     assert "rule add priority 2002 from 192.168.1.21 lookup 200" in b
+
+
+def test_stealth_parity_on_all_wans():
+    from multiwan.net_engine import WanSpec, build_ruleset
+    rs = build_ruleset("eth0", "192.168.50.254/24", [WanSpec(iface="wlan0", slot=1)])
+    assert "oifname @wan_ifs ip ttl set 64" in rs
+    assert 'iifname "eth0" oifname @wan_ifs ip daddr { 10.0.0.0/8' in rs
+    assert rs.index("ip daddr { 10.0.0.0/8") < rs.index('iifname "eth0" oifname @wan_ifs accept')
