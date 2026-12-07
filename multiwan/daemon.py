@@ -719,6 +719,13 @@ class Router:
                 if name in ("update_check", "update_install"):
                     self.db.finish_action(act["id"], *self.start_update(name == "update_install"))
                     continue
+                if name == "lan_takeover":
+                    self.db.finish_action(act["id"], *self.take_over_lan())
+                    continue
+                if name == "lan_giveback":
+                    ok, msg = self.lan.give_back()
+                    self.db.finish_action(act["id"], ok, msg)
+                    continue
                 if name == "reapply":
                     self.db.finish_action(act["id"], True, self.reapply_network("requested from the Web UI"))
                     continue
@@ -747,6 +754,29 @@ class Router:
                                           f"{a.iface} will rotate its MAC as soon as no other adapter is rotating")
             except Exception as exc:
                 self.db.finish_action(act["id"], False, f"error: {exc!r}")
+
+    def take_over_lan(self) -> tuple:
+        """Make MultiWAN's dnsmasq the LAN's DHCP + DNS server, importing the old server's
+        address pool, lease time and fixed addresses so devices keep their addresses."""
+        from .dhcp import validate_dhcp
+        clean, note = None, ""
+        if self.lan.external:
+            imported = self.lan.imported_settings()
+            for attempt in (imported, {k: v for k, v in imported.items() if k not in ("range_start", "range_end")}):
+                try:
+                    clean = validate_dhcp(attempt, self.cfg.lan_cidr)
+                    break
+                except ValueError as exc:
+                    note = f" (its settings could not all be imported: {exc})"
+        ok, msg = self.lan.take_over()
+        if not ok:
+            return False, msg
+        if clean is not None:
+            self.db.set_dhcp_config(clean)
+            self._dhcp_updated = self.db.get_dhcp_config().get("updated_at")
+            self.lan.apply_dhcp_settings(clean)
+            msg += " Imported its address pool, lease time and fixed addresses" + note + "."
+        return True, msg
 
     def start_update(self, install: bool) -> tuple:
         """Hand over to multiwan-update.service: a separate unit, so it survives this

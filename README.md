@@ -185,6 +185,9 @@ UI's bind guard, CSRF protection and password masking.
   `/var/lib/multiwan/lan_cidr` and run `sudo systemctl restart multiwan`.
 - If the upstream Wi-Fi uses the same subnet as the LAN, adapters show an "overlaps LAN"
   error. Pick another `lan_cidr` as described above.
+- If another DHCP/DNS setup already serves the LAN port, MultiWAN leaves it in charge. To
+  let MultiWAN's dnsmasq do DHCP and DNS instead, use **LAN & DHCP → Let MultiWAN run DHCP & DNS**.
+  It imports the old pool, fixed addresses and leases. **Give back** undoes it.
 - To give the interfaces back to NetworkManager, delete
   `/etc/NetworkManager/conf.d/99-multiwan.conf` and run `nmcli general reload`.
 - The Web UI has no login. It is reachable only from the Ethernet LAN, so anyone on that

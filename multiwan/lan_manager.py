@@ -9,7 +9,9 @@ import time
 from typing import List, Optional
 
 import ipaddress
+import json
 import re
+import shutil
 
 from .config import DEFAULT_LAN_CIDR, Config, valid_iface
 from .dhcp import conf_file_of, dnsmasq_dhcp_lines, parse_dnsmasq_conf
@@ -270,6 +272,7 @@ class LanManager:
         self.dns_on_lan_ip = False
         self.external_dhcp: dict = {}
         self.dhcp: Optional[dict] = None
+        self.takeover_path = os.path.join(cfg.state_dir, "lan_takeover.json")
 
     def configure_interface(self) -> bool:
         iface = self.cfg.lan_iface
@@ -330,6 +333,16 @@ class LanManager:
         dhcp = port_owners(self.r, 67, udp=True, addresses=[self.cfg.lan_ip])
         if not dhcp:
             return False
+        if self.took_over():
+            # the user chose MultiWAN for LAN DHCP/DNS: stop the old services again if they came back
+            try:
+                units = self._external_units()
+            except RuntimeError:
+                units = []
+            ok, msg = self._stop_external(units or self.took_over().get("units", []))
+            self.log.warning(f"LAN services taken over earlier were running again; {msg}")
+            if ok:
+                return False
         dns = sorted(set(port_owners(self.r, 53, True, [self.cfg.lan_ip]) +
                          port_owners(self.r, 53, False, [self.cfg.lan_ip])))
         lst = port_listeners(self.r, 67, udp=True, addresses=[self.cfg.lan_ip])
@@ -420,6 +433,117 @@ class LanManager:
         self.log.info(f"dnsmasq started on {self.cfg.lan_iface} ({self.cfg.lan_ip}, {mode}) pid {self.proc.pid}")
         return True
 
+    # ------------------------------------------------- take over / give back
+    def took_over(self) -> dict:
+        """The record of an earlier takeover ({} if MultiWAN never took over the LAN services)."""
+        try:
+            return json.loads(read_file(self.takeover_path) or "{}")
+        except ValueError:
+            return {}
+
+    def _external_units(self) -> List[str]:
+        """systemd units of whatever serves DHCP (port 67) and DNS (port 53) on the LAN address."""
+        lan = [self.cfg.lan_ip]
+        pids = [pid for _, pid, _ in port_listeners(self.r, 67, True, lan) + port_listeners(self.r, 53, True, lan)
+                + port_listeners(self.r, 53, False, lan) if pid]
+        units, missing = [], []
+        for pid in sorted(set(pids)):
+            unit = _unit_of(pid)
+            if unit and unit != "multiwan.service":
+                if unit not in units:
+                    units.append(unit)
+            elif not unit:
+                missing.append(pid)
+        if missing:
+            raise RuntimeError(f"process(es) {missing} serve the LAN but are not systemd services; "
+                               "stop them by hand, then try again")
+        return units
+
+    def _ports_free(self) -> bool:
+        lan = [self.cfg.lan_ip]
+        mine = [self.proc.pid] if self.running() else []
+        return not (port_listeners(self.r, 67, True, lan, mine) or port_listeners(self.r, 53, True, lan, mine)
+                    or port_listeners(self.r, 53, False, lan, mine))
+
+    def _stop_external(self, units: List[str]) -> tuple:
+        for u in units:
+            res = self.r.run(["systemctl", "disable", "--now", u], timeout=60)
+            if not res.ok:
+                return False, f"could not stop {u}: {(res.err or res.out).strip()[:200]}"
+        deadline = time.monotonic() + 10
+        while not self._ports_free() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        if not self._ports_free():
+            return False, "stopped " + ", ".join(units) + " but something still uses port 53 or 67 on the LAN"
+        return True, "stopped and disabled " + ", ".join(units)
+
+    def imported_settings(self) -> dict:
+        """DHCP settings of the existing LAN service, in the Web UI's format (not yet validated)."""
+        ext = self.external_dhcp
+        out: dict = {"dns_mode": "router", "dns_servers": [], "static_leases": ext.get("static_leases") or []}
+        ranges = ext.get("ranges") or []
+        if ranges:
+            parts = [p.strip() for p in re.split(r"[–-]", ranges[0]) if p.strip()]
+            if len(parts) == 2:
+                out["range_start"], out["range_end"] = parts
+        if ext.get("lease_time"):
+            out["lease_time"] = ext["lease_time"]
+        return out
+
+    def take_over(self) -> tuple:
+        """Stop the existing LAN DHCP/DNS services and let MultiWAN's dnsmasq do both.
+
+        Copies the old lease file first so devices keep their addresses. Returns (ok, message)."""
+        if not self.external:
+            return False, "MultiWAN already serves DHCP and DNS on the LAN"
+        if self.r.dry_run or not self.r.which("systemctl"):
+            return False, "taking over needs systemd"
+        try:
+            units = self._external_units()
+        except RuntimeError as exc:
+            return False, str(exc)
+        old_leases = self.external_dhcp.get("lease_file") or ""
+        if old_leases and os.path.isfile(old_leases) and self.lease_count() == 0:
+            os.makedirs(os.path.dirname(self.leases_path), exist_ok=True)
+            shutil.copyfile(old_leases, self.leases_path)
+        ok, msg = self._stop_external(units)
+        if not ok:
+            self._start_units(units)  # leave the LAN as it was
+            return False, msg + "; the old services were started again"
+        write_file(self.takeover_path, json.dumps({"units": units, "at": time.time(),
+                                                   "server": self.external_dhcp.get("server", "")}) + "\n")
+        self.external, self.external_dhcp, self.external_detail = False, {}, ""
+        self.dhcp_only = self.dns_on_lan_ip = False
+        self.problem, self.fail_count, self.next_start = "", 0, 0.0
+        self._checked_external = True
+        self.log.info(f"took over LAN DHCP and DNS: {msg}; MultiWAN's dnsmasq now serves both")
+        return True, f"{msg}. MultiWAN's dnsmasq now hands out addresses and answers DNS on {self.cfg.lan_ip}."
+
+    def _start_units(self, units: List[str]) -> None:
+        for u in units:
+            self.r.run(["systemctl", "enable", "--now", u], timeout=60)
+
+    def give_back(self) -> tuple:
+        """Undo take_over: stop MultiWAN's dnsmasq and start the old services again."""
+        rec = self.took_over()
+        if not rec:
+            return False, "MultiWAN never took over the LAN services, so there is nothing to give back"
+        units = rec.get("units") or []
+        self.stop()
+        self._start_units(units)
+        try:
+            os.unlink(self.takeover_path)
+        except OSError:
+            pass
+        deadline = time.monotonic() + 10
+        lan = [self.cfg.lan_ip]
+        while not port_listeners(self.r, 67, True, lan) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self._checked_external = False
+        self.next_start = 0.0
+        self.log.info("gave LAN DHCP and DNS back to " + ", ".join(units))
+        return True, "started " + ", ".join(units) + " again; MultiWAN no longer runs DHCP/DNS on the LAN"
+
     def apply_dhcp_settings(self, settings: dict) -> None:
         """New DHCP settings from the Web UI: regenerate and restart our dnsmasq if it runs."""
         self.dhcp = settings
@@ -445,6 +569,7 @@ class LanManager:
             ([self.cfg.lan_ip] if not self.dhcp_only or self.dns_on_lan_ip
              else lan_reachable_dns(self.cfg, self.current_dns))
         return {"mode": "multiwan" if self.running() else "stopped", "lan_iface": self.cfg.lan_iface,
+                "took_over": self.took_over().get("units", []),
                 "lan_cidr": self.cfg.lan_cidr, "server": "dnsmasq (MultiWAN)",
                 "pid": self.proc.pid if self.running() else 0, "unit": "multiwan.service",
                 "effective": {"ranges": [f"{a} – {b}" for a, b in rng],

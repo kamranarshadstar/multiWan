@@ -221,6 +221,7 @@ details.rep summary::-webkit-details-marker{display:none}
       <div class="pad row between"><h2>DHCP server on the LAN</h2><span id="dhcp-who" class="pill s-info">loading</span></div>
       <div id="dhcp-note" class="pad help" style="padding-top:0"></div>
       <div class="kv" id="dhcp-eff" style="padding-top:0"></div>
+      <div class="pad row" id="dhcp-take" style="padding-top:0" hidden></div>
     </div>
     <div class="card">
       <div class="pad row between"><h2>Address leases</h2><span class="mut" id="lease-count"></span></div>
@@ -680,7 +681,7 @@ function renderReport(rep, when){
 }
 async function refreshActions(){
   try { actions = await (await fetch("/api/actions")).json() } catch { return }
-  const names = {diagnose:"Diagnostics", reconnect:"Reconnect", rotate:"Rotate MAC", reapply:"Re-apply rules"};
+  const names = {diagnose:"Diagnostics", reconnect:"Reconnect", rotate:"Rotate MAC", reapply:"Re-apply rules", lan_takeover:"Take over LAN DHCP & DNS", lan_giveback:"Give back LAN DHCP & DNS"};
   setHTML($("#actions"), actions.length ? actions.slice(0, 15).map(a => {
     const res = typeof a.result === "object" ? `overall: ${a.result.status}` : a.result;
     const cls = a.status === "failed" ? "s-fail" : a.status === "done" ? "s-ok" : "s-warn";
@@ -721,6 +722,13 @@ async function refreshDhcp(){
       <td>${l.expires ? (l.expires < now ? '<span class="err">expired</span>' : ago(l.expires)) : "never"}</td>
       <td>${ext || fixedMacs.has(l.mac) ? "" : `<button type="button" data-fix='${esc(JSON.stringify({mac:l.mac, ip:l.ip, name:l.name}))}'>Make fixed</button>`}</td></tr>`).join("")
     : '<tr><td colspan="5" class="empty">No devices have an address yet.</td></tr>');
+  const take = $("#dhcp-take"), back = st.took_over || [];
+  take.hidden = !(ext || back.length);
+  setHTML(take, ext
+    ? `<button class="primary" type="button" data-lan="lan_takeover">Let MultiWAN run DHCP &amp; DNS</button>
+       <span class="help">Stops ${esc(st.unit || st.server)} and the DNS server on ${esc((st.lan_cidr || "").split("/")[0])}, imports their pool, lease time, fixed addresses and current leases, then MultiWAN's dnsmasq does both. Can be undone.</span>`
+    : back.length ? `<button type="button" data-lan="lan_giveback">Give back to ${esc(back.join(", "))}</button>
+       <span class="help">MultiWAN's dnsmasq answers DNS and hands out addresses. This starts the previous services again instead.</span>` : "");
   $("#dhcp-applies").textContent = ext
     ? "Saved here and used whenever MultiWAN runs the LAN's DHCP server itself (it does not while the existing service above is running)."
     : "Changes apply immediately; devices pick them up when they renew their lease.";
@@ -732,6 +740,23 @@ async function refreshDhcp(){
   }
 }
 $("#add-static").addEventListener("click", () => addStatic());
+document.addEventListener("click", async e => {
+  const b = e.target.closest("button[data-lan]"); if (!b) return;
+  const take = b.dataset.lan === "lan_takeover";
+  if (!confirm(take ? "Stop the existing DHCP/DNS services and let MultiWAN's dnsmasq do both?"
+                    : "Stop MultiWAN's DHCP/DNS and start the previous services again?")) return;
+  b.disabled = true;
+  try {
+    const r = await post("/api/actions", {action: b.dataset.lan});
+    toast(take ? "Taking over LAN DHCP and DNS…" : "Giving LAN DHCP and DNS back…");
+    for (let i = 0; i < 30; i++) {
+      await new Promise(res => setTimeout(res, 1000));
+      const a = ((await (await fetch("/api/actions")).json()) || []).find(x => x.id === r.id);
+      if (a && a.status !== "queued" && a.status !== "running") { toast(a.result || a.status, a.status !== "done" && a.status !== "ok"); break }
+    }
+  } catch (err) { toast("Error: " + err.message, true) }
+  b.disabled = false; dhcpLoaded = false; refreshDhcp();
+});
 $("#dhcpform").dns_mode.addEventListener("change", syncDnsField);
 document.addEventListener("click", e => {
   const del = e.target.closest("button[data-del]"); if (del) del.closest("tr").remove();

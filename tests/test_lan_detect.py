@@ -277,3 +277,92 @@ def test_custom_dns_must_be_reachable_from_lan():
         validate_dhcp({"dns_mode": "custom", "dns_servers": "192.168.1.1"}, "192.168.50.254/24")
     ok = validate_dhcp({"dns_mode": "custom", "dns_servers": "1.1.1.1, 192.168.50.10"}, "192.168.50.254/24")
     assert ok["dns_servers"] == ["1.1.1.1", "192.168.50.10"]
+
+
+class LanRouterMachine(FakeRunner):
+    """lan-router's dnsmasq (DHCP, pid 931) and unbound (DNS, pid 945) as systemd services."""
+    UNITS = {931: "lan-router.service", 945: "unbound.service"}
+
+    def __init__(self, stop_fails=False):
+        super().__init__(which={"dnsmasq", "systemctl"})
+        self.running = set(self.UNITS.values())
+        self.stop_fails = stop_fails
+
+    def run(self, args, input=None, timeout=30):
+        from multiwan.util import CmdResult
+        self.history.append(list(args))
+        if args[0] == "systemctl" and args[1] in ("disable", "enable"):
+            if args[1] == "disable" and self.stop_fails:
+                return CmdResult(1, "", "Access denied")
+            (self.running.discard if args[1] == "disable" else self.running.add)(args[-1])
+            return CmdResult(0, "", "")
+        if args[0] == "ss":
+            out = ""
+            if args[-1] == "sport = :67" and "lan-router.service" in self.running:
+                out += LANROUTER_67
+            if args[-1] == "sport = :53":
+                out += 'UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=323,fd=13))\n'
+                if "unbound.service" in self.running:
+                    out += 'UNCONN 0 0 192.168.50.254:53 0.0.0.0:* users:(("unbound",pid=945,fd=3))\n'
+            return CmdResult(0, out, "")
+        return CmdResult(0, "", "")
+
+
+def _takeover_env(tmp_path, monkeypatch, **kw):
+    import multiwan.lan_manager as lm
+    monkeypatch.setattr(lm, "_unit_of", lambda pid: LanRouterMachine.UNITS.get(pid, ""))
+    old_leases = tmp_path / "old.leases"
+    old_leases.write_text("1796636428 00:a0:98:67:23:e6 192.168.50.190 OPNsense *\n")
+    cfg = Config(lan_iface="enp0s25", lan_cidr="192.168.50.254/24", run_dir=str(tmp_path / "r"),
+                 state_dir=str(tmp_path / "s"))
+    r = LanRouterMachine(**kw)
+    lan = lm.LanManager(cfg, r, NullLog())
+    lan.ensure_dnsmasq()
+    assert lan.external
+    lan.external_dhcp.update({"ranges": ["192.168.50.190 – 192.168.50.190"], "lease_time": "12h",
+                              "lease_file": str(old_leases),
+                              "static_leases": [{"mac": "d4:ca:6d:0d:e3:e5", "ip": "192.168.50.190", "name": ""}]})
+    return lan, r
+
+
+def test_take_over_stops_old_services_and_keeps_leases(tmp_path, monkeypatch):
+    from multiwan.dhcp import validate_dhcp
+    lan, r = _takeover_env(tmp_path, monkeypatch)
+    imported = validate_dhcp(lan.imported_settings(), "192.168.50.254/24")
+    assert (imported["range_start"], imported["range_end"]) == ("192.168.50.190", "192.168.50.190")
+    assert imported["static_leases"][0]["mac"] == "d4:ca:6d:0d:e3:e5"
+    ok, msg = lan.take_over()
+    assert ok, msg
+    assert ["systemctl", "disable", "--now", "lan-router.service"] in r.history
+    assert ["systemctl", "disable", "--now", "unbound.service"] in r.history
+    assert not lan.external and lan.took_over()["units"] == ["lan-router.service", "unbound.service"]
+    assert "192.168.50.190" in open(lan.leases_path).read()  # devices keep their addresses
+    assert lan.dhcp_status()["took_over"] == ["lan-router.service", "unbound.service"]
+
+
+def test_take_over_failure_restores_old_services(tmp_path, monkeypatch):
+    lan, r = _takeover_env(tmp_path, monkeypatch, stop_fails=True)
+    ok, msg = lan.take_over()
+    assert not ok and "Access denied" in msg and lan.external
+    assert not lan.took_over()
+
+
+def test_give_back_restarts_old_services(tmp_path, monkeypatch):
+    lan, r = _takeover_env(tmp_path, monkeypatch)
+    assert lan.take_over()[0]
+    ok, msg = lan.give_back()
+    assert ok and r.running == {"lan-router.service", "unbound.service"}
+    assert not lan.took_over()
+    lan.ensure_dnsmasq()
+    assert lan.external  # left in charge again
+    assert not lan.give_back()[0]
+
+
+def test_taken_over_services_are_stopped_again_if_they_return(tmp_path, monkeypatch):
+    lan, r = _takeover_env(tmp_path, monkeypatch)
+    assert lan.take_over()[0]
+    r.running.add("unbound.service")
+    r.running.add("lan-router.service")  # e.g. re-enabled by another tool, then a reboot
+    lan._checked_external = False
+    lan.ensure_dnsmasq()
+    assert not lan.external and not r.running

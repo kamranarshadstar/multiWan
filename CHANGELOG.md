@@ -4,6 +4,18 @@ The running version is shown in the Web UI header and under Settings → About t
 installation. The version number is in `multiwan/__init__.py` and `pyproject.toml`
 (kept equal by a test); `install.sh` also records the exact git commit it installed.
 
+## 0.8.0 (2026-12-07)
+- MultiWAN's dnsmasq can now be the LAN's DNS server as well as its DHCP server when another
+  setup (e.g. lan-router's dnsmasq + unbound) was serving the LAN. LAN & DHCP tab →
+  **Let MultiWAN run DHCP & DNS**:
+  - imports the old server's address pool, lease time, fixed addresses and current leases,
+    so devices keep their addresses;
+  - stops and disables the services that held ports 67 and 53 on the LAN address;
+  - then starts dnsmasq for both, answering DNS on the LAN address with caching and
+    DNS-rebind protection.
+  If stopping fails, the old services are started again. **Give back** undoes it. Services
+  that were taken over are stopped again if something restarts them.
+
 ## 0.7.3 (2026-12-07)
 - Fix: LAN devices could not resolve names when dnsmasq runs DHCP-only (another program
   owns port 53). They were given the upstream Wi-Fi's DNS server, usually a private
