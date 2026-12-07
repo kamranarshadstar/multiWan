@@ -257,3 +257,23 @@ def test_web_ui_port_opened_in_firewalld_and_ufw():
     assert ["firewall-cmd", "--permanent", "--zone=lan", "--add-port=8080/tcp"] in r.history
     assert ["ufw", "allow", "in", "on", "enp0s25", "to", "192.168.50.254", "port", "8080", "proto", "tcp",
             "comment", "multiwan web ui"] in r.history
+
+
+def test_dhcp_only_never_hands_out_blocked_private_dns():
+    from multiwan.lan_manager import build_dnsmasq_conf, lan_reachable_dns
+    cfg = Config(lan_iface="enp0s25", lan_cidr="192.168.50.254/24")
+    # upstream AP DNS is private -> LAN devices could not reach it through the WAN
+    assert lan_reachable_dns(cfg, ["192.168.1.1"]) == cfg.fallback_dns
+    assert lan_reachable_dns(cfg, ["192.168.1.1", "8.8.8.8"]) == ["8.8.8.8"]
+    assert lan_reachable_dns(cfg, ["192.168.50.2"]) == ["192.168.50.2"]  # on the LAN itself
+    conf = build_dnsmasq_conf(cfg, "/s", "/l", dhcp_only=True, client_dns=["192.168.1.1"])
+    assert "dhcp-option=option:dns-server,1.1.1.1,9.9.9.9" in conf
+
+
+def test_custom_dns_must_be_reachable_from_lan():
+    import pytest
+    from multiwan.dhcp import validate_dhcp
+    with pytest.raises(ValueError, match="private address outside the LAN"):
+        validate_dhcp({"dns_mode": "custom", "dns_servers": "192.168.1.1"}, "192.168.50.254/24")
+    ok = validate_dhcp({"dns_mode": "custom", "dns_servers": "1.1.1.1, 192.168.50.10"}, "192.168.50.254/24")
+    assert ok["dns_servers"] == ["1.1.1.1", "192.168.50.10"]

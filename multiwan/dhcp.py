@@ -75,6 +75,12 @@ def validate_dhcp(data: Dict[str, Any], lan_cidr: str) -> Dict[str, Any]:
                 raise ValueError(f"DNS server '{s}' is not an IPv4 address")
         if not servers or len(servers) > 4:
             raise ValueError("custom DNS needs 1 to 4 server addresses")
+        from .net_engine import blocked_for_lan
+        for srv in servers:
+            if blocked_for_lan(srv, lan_cidr):
+                raise ValueError(f"DNS server {srv} is a private address outside the LAN; LAN devices "
+                                 "are not allowed to reach those through the Wi-Fi adapters. Use a public "
+                                 "DNS server (e.g. 1.1.1.1) or the router's own address.")
     out["dns_mode"], out["dns_servers"] = mode, servers
 
     statics, seen_mac, seen_ip = [], set(), set()

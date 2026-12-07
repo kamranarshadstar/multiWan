@@ -4,6 +4,14 @@ The running version is shown in the Web UI header and under Settings → About t
 installation. The version number is in `multiwan/__init__.py` and `pyproject.toml`
 (kept equal by a test); `install.sh` also records the exact git commit it installed.
 
+## 0.7.3 (2026-12-07)
+- Fix: LAN devices could not resolve names when dnsmasq runs DHCP-only (another program
+  owns port 53). They were given the upstream Wi-Fi's DNS server, usually a private
+  address such as 192.168.1.1, which the firewall blocks for LAN traffic. They now get
+  only DNS servers they can reach, otherwise `fallback_dns` (1.1.1.1, 9.9.9.9).
+- The LAN & DHCP tab refuses a custom DNS server that is a private address outside the
+  LAN, for the same reason.
+
 ## 0.7.2 (2026-12-07)
 - Fix: the Web UI stopped answering after a while ("Too many open files", empty page).
   Each request left a database connection open; they are now closed when the request

@@ -163,7 +163,7 @@ def build_dnsmasq_conf(cfg: Config, servers_file: str, leases_file: str,
         f"listen-address={cfg.lan_ip}",
     ]
     if dhcp_only:
-        dns = ",".join(custom_dns or client_dns or cfg.fallback_dns)
+        dns = ",".join(custom_dns or lan_reachable_dns(cfg, client_dns or []))
         lines += ["port=0", f"dhcp-option=option:dns-server,{dns}"]
     else:
         lines += [
@@ -232,6 +232,15 @@ def port_owners(runner: Runner, port: int, udp: bool = True, addresses: Optional
         unit = _unit_of(pid)
         out.append(f"{name} (pid {pid}{', ' + unit if unit else ''}) on {local}")
     return sorted(set(out))
+
+
+def lan_reachable_dns(cfg: Config, servers: List[str]) -> List[str]:
+    """DNS servers LAN devices can actually reach. Upstream Wi-Fi DNS is usually the access
+    point (e.g. 192.168.1.1), a private address the firewall blocks for forwarded LAN
+    traffic, so those are replaced by fallback_dns."""
+    from .net_engine import blocked_for_lan
+    ok = [s for s in servers if not blocked_for_lan(s, cfg.lan_cidr)]
+    return ok or list(cfg.fallback_dns)
 
 
 def build_servers_file(dns: List[str]) -> str:
@@ -433,7 +442,8 @@ class LanManager:
         d = dict(self.dhcp or {})
         rng = effective_ranges(self.cfg, d) if self.cfg.lan_cidr != "auto" else []
         dns = d.get("dns_servers") if d.get("dns_mode") == "custom" else \
-            ([self.cfg.lan_ip] if not self.dhcp_only or self.dns_on_lan_ip else self.current_dns)
+            ([self.cfg.lan_ip] if not self.dhcp_only or self.dns_on_lan_ip
+             else lan_reachable_dns(self.cfg, self.current_dns))
         return {"mode": "multiwan" if self.running() else "stopped", "lan_iface": self.cfg.lan_iface,
                 "lan_cidr": self.cfg.lan_cidr, "server": "dnsmasq (MultiWAN)",
                 "pid": self.proc.pid if self.running() else 0, "unit": "multiwan.service",

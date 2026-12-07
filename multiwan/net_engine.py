@@ -84,6 +84,15 @@ def _q(iface: str) -> str:
 PRIVATE_RANGES = "10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16"
 
 
+def blocked_for_lan(ip: str, lan_cidr: str) -> bool:
+    """True if LAN devices cannot reach ``ip``: it is in PRIVATE_RANGES (dropped when
+    forwarded to a WAN) and not on the LAN itself."""
+    addr = ipaddress.IPv4Address(ip)
+    if lan_cidr and lan_cidr != "auto" and addr in ipaddress.ip_interface(lan_cidr).network:
+        return False
+    return any(addr in ipaddress.ip_network(n.strip()) for n in PRIVATE_RANGES.split(","))
+
+
 def build_ruleset(lan_iface: str, lan_cidr: str, wans: Iterable[WanSpec]) -> str:
     """Return a complete, atomic nft script for the multiwan table."""
     wans = sorted(wans, key=lambda w: w.slot)
