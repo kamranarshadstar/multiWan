@@ -87,6 +87,14 @@ svg.spark{display:block;width:100%;height:46px;margin-top:6px}
 .btbl .mini{max-width:none}
 .mini{height:6px;border-radius:3px;background:var(--soft);overflow:hidden;margin-top:4px;max-width:180px}
 .mini i{display:block;height:100%;background:var(--acc)}
+.sw{position:relative;display:inline-flex;width:40px;height:22px;flex:none;cursor:pointer}
+.sw input{position:absolute;inset:0;opacity:0;margin:0;cursor:pointer;z-index:1}
+.sw i{width:100%;height:100%;border-radius:999px;background:var(--mut);opacity:.55;transition:background .15s,opacity .15s}
+.sw i::after{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.35);transition:transform .15s}
+.sw input:checked+i{background:var(--ok);opacity:1}
+.sw input:checked+i::after{transform:translateX(18px)}
+.sw input:focus-visible+i{outline:2px solid var(--acc);outline-offset:2px}
+.sw input:disabled{cursor:progress}.sw input:disabled+i{opacity:.4}
 .acts{margin-top:auto;padding:10px 16px 14px;display:flex;gap:8px;flex-wrap:wrap;border-top:1px solid var(--line)}
 .err{color:var(--fail)}
 .sigicon{display:inline-flex}
@@ -452,7 +460,7 @@ function renderBalance(ads){
   for (const a of ads) {
     const tr = tb.querySelector(`tr[data-iface="${CSS.escape(a.iface)}"]`); if (!tr) continue;
     const x = balInfo(a.iface), [q, , qc] = sigQuality(a.signal_dbm);
-    setHTML(tr.querySelector(".b-state"), `<span class="pill ${stateCls(a.state)}">${esc(a.state)}</span>`);
+    setHTML(tr.querySelector(".b-state"), `<span class="pill ${stateCls(a.state)}">${esc(a.state === "disabled" ? "off" : a.state)}</span>`);
     setHTML(tr.querySelector(".b-sig"), a.signal_dbm != null ? `<b style="color:${qc}">${a.signal_dbm}</b> <span class="mut">dBm</span>` : "—");
     setHTML(tr.querySelector(".b-speed"), x.capacity_mbps != null ? `${x.capacity_mbps} · ${x.used_mbps} · <b>${x.spare_mbps}</b> <span class="mut">Mbit/s</span>` : "—");
     setHTML(tr.querySelector(".b-share"), x.killing ? `<span class="s-warn">killing (${x.killing}s)</span>`
@@ -555,7 +563,7 @@ function cardParts(a, totalConns){
   const [q, qp, qc] = sigQuality(a.signal_dbm), share = totalConns ? Math.round(100*a.active_conns/totalConns) : 0;
   const busy = /rotat|drain/.test(a.state), killing = balInfo(a.iface).killing;
   const head = `<div><div class="name mono">${esc(a.iface)}</div><div class="sub">${esc(a.driver)}${a.phy ? " · " + esc(a.phy) : ""} · slot ${a.slot ?? "—"}</div></div>
-      <div class="row" style="flex-wrap:nowrap">${a.signal_dbm != null ? `<span class="sigicon" title="signal ${a.signal_dbm} dBm (${q})" style="color:${qc}">${sigBars(qp)}</span>` : ""}<span class="pill ${stateCls(a.state)}">${esc(a.state)}</span></div>`;
+      <div class="row" style="flex-wrap:nowrap">${a.signal_dbm != null ? `<span class="sigicon" title="signal ${a.signal_dbm} dBm (${q})" style="color:${qc}">${sigBars(qp)}</span>` : ""}<span class="pill ${stateCls(a.state)}">${esc(a.state === "disabled" ? "off" : a.state)}</span>${powerSwitch(a)}</div>`;
   const kv = `
       <span>IPv4 → gateway</span><span class="mono">${esc(a.ipv4 || "—")} → ${esc(a.gateway || "—")}</span>
       <span>MAC</span><span class="mono">${esc(a.mac)}${a.mac && a.perm_mac && a.mac !== a.perm_mac ? ' <span class="mut">(random)</span>' : ""}</span>
@@ -569,21 +577,42 @@ function cardParts(a, totalConns){
       ${a.error_count || a.last_error ? `<span>Last error</span><span class="err">${a.error_count}× · ${esc(a.last_error)}</span>` : ""}`;
   const off = a.state === "disabled";
   const acts = off ? `
-      <button class="primary" data-act="adapter_on" data-target="${esc(a.iface)}">Turn on</button>
-      <span class="help">Turned off: not connected, not used for traffic. Stays off after restarts until you turn it on.</span>` : `
-      ${powerButton(a)}
+      <span class="help">Turned off: not connected and not used for traffic. It stays off after restarts until you switch it on (top right).</span>` : `
       <button data-act="diagnose" data-target="${esc(a.iface)}">Diagnose</button>
       <button data-act="reconnect" data-target="${esc(a.iface)}" data-confirm="Reconnect ${esc(a.iface)}? Its connections drop; others keep working.">Reconnect</button>
       <button data-act="rotate" data-target="${esc(a.iface)}" ${busy ? "disabled" : ""} data-confirm="Give ${esc(a.iface)} a new random MAC now? It drains its connections first.">Rotate MAC</button>
       ${killButton(a, killing)}`;
   return {head, kv, acts};
 }
-function powerButton(a){
-  const others = status.adapters.filter(o => o.present && o.iface !== a.iface && o.state === "active").length;
-  const warn = others ? `Its connections end; devices continue through the other ${others === 1 ? "adapter" : others + " adapters"}.`
-    : "It is the only working adapter: the LAN has NO internet until another adapter or this one is on again.";
-  return `<button data-act="adapter_off" data-target="${esc(a.iface)}" data-confirm="Turn ${esc(a.iface)} off? ${warn} It stays off after restarts until you turn it on.">Turn off</button>`;
+/* on/off switch per adapter; "powerPending" holds the wanted position until the daemon reports it */
+const powerPending = {};
+function powerSwitch(a){
+  const p = powerPending[a.iface], isOn = a.state !== "disabled";
+  if (p && (p.on === isOn || Date.now() > p.until)) delete powerPending[a.iface];
+  const on = powerPending[a.iface] ? powerPending[a.iface].on : isOn;
+  return `<label class="sw" title="${on ? "On: click to turn " + esc(a.iface) + " off" : "Off: click to turn " + esc(a.iface) + " on"}">
+    <input type="checkbox" role="switch" aria-label="${esc(a.iface)} on/off" data-power="${esc(a.iface)}" ${on ? "checked" : ""} ${powerPending[a.iface] ? "disabled" : ""}><i></i></label>`;
 }
+function powerWarning(iface){
+  const others = status.adapters.filter(o => o.present && o.iface !== iface && o.state === "active").length;
+  return others ? `Its connections end; devices continue through the other ${others === 1 ? "adapter" : others + " adapters"}.`
+    : "It is the only working adapter: the LAN has NO internet until an adapter is on again.";
+}
+document.addEventListener("change", async e => {
+  const sw = e.target.closest("input[data-power]"); if (!sw) return;
+  const iface = sw.dataset.power, on = sw.checked;
+  if (!on && !confirm(`Turn ${iface} off? ${powerWarning(iface)} It stays off after restarts until you switch it on.`)) { sw.checked = true; return }
+  powerPending[iface] = {on, until: Date.now() + 20000};
+  sw.disabled = true;
+  try {
+    await post("/api/actions", {action: on ? "adapter_on" : "adapter_off", target: iface});
+    toast(`${on ? "Turning on" : "Turning off"} ${iface}`);
+    refreshActions(); refreshStatus();
+  } catch (err) {
+    delete powerPending[iface]; sw.checked = !on; sw.disabled = false;
+    toast("Error: " + err.message, true);
+  }
+});
 function killButton(a, killing){
   return `<button class="danger" data-act="kill" data-target="${esc(a.iface)}" ${killing || !/active|degraded|drain/.test(a.state) ? "disabled" : ""}
     data-confirm="Kill all ${a.active_conns} connections on ${esc(a.iface)}? Downloads, calls and streams using it are cut; devices reconnect through the other adapters.">${killing ? `Killing… ${killing}s` : "Kill connections"}</button>`;

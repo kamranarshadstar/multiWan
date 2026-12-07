@@ -201,8 +201,10 @@ class Bootstrap:
                     conflicts.append(unit)
             nm = self.r.run(["systemctl", "is-active", "NetworkManager"], timeout=5).out.strip()
             if nm == "active":
-                self.db.set_build_check("conflict:NetworkManager", "warn",
-                                        "running; multiwan sets each wlan* and the LAN port to unmanaged")
+                # Not a problem: it is told to leave MultiWAN's interfaces alone (99-multiwan.conf),
+                # and the conflict guard takes them back if it grabs one again.
+                self.db.set_build_check("conflict:NetworkManager", "ok",
+                                        "running, and told to leave the LAN port and the Wi-Fi adapters to MultiWAN")
             else:
                 self.db.set_build_check("conflict:NetworkManager", "ok", "not running")
         if conflicts:

@@ -4,6 +4,14 @@ The running version is shown in the Web UI header and under Settings → About t
 installation. The version number is in `multiwan/__init__.py` and `pyproject.toml`
 (kept equal by a test); `install.sh` also records the exact git commit it installed.
 
+## 0.13.1 (2026-12-07)
+- Each adapter card now has an **on/off switch** (top right, next to its state) instead
+  of the Turn off / Turn on buttons. Switching off still asks for confirmation. The
+  switch shows the new position straight away and stays greyed out until the router
+  confirms it. A turned-off adapter shows "off".
+- Health tab: "NetworkManager running" is now **ok**, not a warning. MultiWAN tells it to
+  leave the LAN port and the Wi-Fi adapters alone, so its running is no problem.
+
 ## 0.13.0 (2026-12-07)
 - **Turn Wi-Fi adapters off and on from the Web UI** (Overview: each adapter card).
   - **Turn off:** takes the adapter out of load balancing, ends its connections (devices
