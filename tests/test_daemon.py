@@ -453,3 +453,48 @@ def test_boss_mode_takes_the_lan_over_and_give_back_turns_it_off(env):
     r._boss_retry = 0
     r.run_guard()
     assert lan.calls == ["take_over", "give_back"]  # the other router stays, as asked
+
+
+def test_adapter_turned_off_and_on_from_the_web_ui(env):
+    from multiwan.daemon import DISABLED
+    r, db, clock, wifi, net, lan, _ = env()
+    run(r, clock, 6)
+    a = r.adapters["wlan0"]
+    net.conns[a.mark] = 7
+    a.active_conns = 7
+    db.queue_action("adapter_off", "wlan0")
+    run(r, clock, 2)
+    assert a.state == DISABLED and "wlan0" in wifi.down
+    assert a.mark in net.flushed and "wlan0" not in net.balanced() and net.balanced() == ["wlan1"]
+    assert db.recent_actions()[0]["result"] == "wlan0 is off; its 7 connections were ended"
+    run(r, clock, 30)  # nothing brings it back by itself
+    assert a.state == DISABLED
+
+    # other actions are refused while it is off
+    db.queue_action("reconnect", "wlan0")
+    run(r, clock, 1)
+    assert "turn it on first" in db.recent_actions()[0]["result"]
+
+    # it stays off after a restart, even if the interface name changes (matched by its MAC)
+    perm = a.perm_mac
+    r2, db2, clock2, wifi2, *_ = env(ifaces=("wlan5", "wlan1"))
+    wifi2.macs["wlan5"] = perm
+    run(r2, clock2, 6)
+    assert r2.adapters["wlan5"].state == DISABLED and r2.adapters["wlan1"].state == ACTIVE
+
+    db.queue_action("adapter_on", "wlan0")
+    run(r, clock, 1)
+    assert a.state != DISABLED and db.get_state("adapters_off") == []
+    run(r, clock, 6)
+    assert a.state == ACTIVE and sorted(net.balanced()) == ["wlan0", "wlan1"]
+
+
+def test_new_wifi_settings_do_not_turn_an_adapter_back_on(env):
+    from multiwan.daemon import DISABLED
+    r, db, clock, *_ = env()
+    run(r, clock, 6)
+    db.queue_action("adapter_off", "wlan1")
+    run(r, clock, 1)
+    db.set_wifi_config("OtherNet", "password2", "5ghz", 86400, 900)
+    run(r, clock, 6)
+    assert r.adapters["wlan1"].state == DISABLED and r.adapters["wlan0"].state == ACTIVE

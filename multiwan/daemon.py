@@ -51,6 +51,7 @@ from .wifi_manager import Lease, WifiManager, random_mac
 NEW, IDLE, ASSOCIATING, DHCP, HEALTHCHECK = "new", "idle", "associating", "dhcp", "healthcheck"
 ACTIVE, DEGRADED, DRAINING, ROTATING, ERROR = "active", "degraded", "draining", "rotating", "error"
 REMOVED = "removed"
+DISABLED = "disabled"  # turned off from the Web UI: link down, nothing running on it
 
 LAN_CHECK_SEC = 5
 LAN_SWITCH_AFTER_SEC = 15
@@ -214,6 +215,43 @@ class Router:
         self.wifi.teardown(a.iface)
         a.lease = None
 
+    # ------------------------------------------------------- turn off / on
+    def _off_keys(self) -> set:
+        return set(self.db.get_state("adapters_off", []) or [])
+
+    def is_turned_off(self, a: Adapter) -> bool:
+        keys = self._off_keys()
+        return bool(a.perm_mac and a.perm_mac in keys) or a.iface in keys
+
+    def turn_off(self, a: Adapter, now: float) -> str:
+        """Take an adapter out of use until it is turned on again, across restarts and
+        replugs (remembered by its hardware MAC, so a renamed interface stays off)."""
+        if a.state == DISABLED:
+            return f"{a.iface} is already off"
+        if a.rotating:
+            self._end_rotation(a, now, success=False)
+        conns = a.active_conns
+        self._detach(a)
+        self.net.flush_conns(a.mark)
+        self.wifi.link_down(a.iface)
+        a.rotate_requested = False
+        a.active_conns = 0
+        self._set_state(a, DISABLED)
+        self.db.set_state("adapters_off", sorted(self._off_keys() | {a.perm_mac or a.iface}))
+        self.log.warning(f"{a.iface}: turned off from the Web UI ({conns} connections ended)")
+        return f"{a.iface} is off" + (f"; its {conns} connections were ended" if conns else "")
+
+    def turn_on(self, a: Adapter) -> str:
+        self.db.set_state("adapters_off", sorted(self._off_keys() - {a.perm_mac, a.iface}))
+        if a.state != DISABLED:
+            return f"{a.iface} is already on"
+        a.error_count = 0
+        a.last_error = ""
+        a.mac_randomized = False  # comes back with a fresh random MAC
+        self._set_state(a, NEW)
+        self.log.info(f"{a.iface}: turned on from the Web UI; connecting")
+        return f"{a.iface} is on and connecting"
+
     def _interval(self) -> int:
         return int(self.wifi_cfg.get("rotation_interval_sec") or 0)
 
@@ -232,6 +270,8 @@ class Router:
             self.log.info(f"Wi-Fi settings changed (SSID '{new.get('ssid')}', band {new.get('band')}); "
                           "pushing to all adapters")
             for a in self.adapters.values():
+                if a.state == DISABLED:
+                    continue  # stays off; picks up the new settings when turned on
                 if a.rotating:
                     self._end_rotation(a, self.clock(), success=False)
                 if a.state != IDLE:
@@ -269,6 +309,10 @@ class Router:
                         phy=self.wifi.phy(iface), perm_mac=self.wifi.mac(iface))
             a.mac = a.perm_mac
             self.adapters[iface] = a
+            if self.is_turned_off(a):
+                self.wifi.link_down(iface)
+                self._set_state(a, DISABLED)
+                self.log.info(f"{iface}: stays off (turned off in the Web UI)")
             self.log.info(f"adapter added: {iface} (driver {a.driver}, {a.phy or 'phy?'}, "
                           f"slot {a.slot}, table/mark {a.table})")
         for iface in [i for i in self.adapters if i not in present]:
@@ -748,6 +792,12 @@ class Router:
                 a = self.adapters.get(target)
                 if a is None:
                     self.db.finish_action(act["id"], False, f"adapter {target} is not present")
+                elif name == "adapter_off":
+                    self.db.finish_action(act["id"], True, self.turn_off(a, now))
+                elif name == "adapter_on":
+                    self.db.finish_action(act["id"], True, self.turn_on(a))
+                elif a.state == DISABLED:
+                    self.db.finish_action(act["id"], False, f"{a.iface} is turned off; turn it on first")
                 elif name == "reconnect":
                     if a.rotating:
                         self._end_rotation(a, now, success=False)

@@ -4,6 +4,18 @@ The running version is shown in the Web UI header and under Settings → About t
 installation. The version number is in `multiwan/__init__.py` and `pyproject.toml`
 (kept equal by a test); `install.sh` also records the exact git commit it installed.
 
+## 0.13.0 (2026-12-07)
+- **Turn Wi-Fi adapters off and on from the Web UI** (Overview: each adapter card).
+  - **Turn off:** takes the adapter out of load balancing, ends its connections (devices
+    continue through the other adapters), disconnects it and sets its link down.
+  - **It stays off** after a restart or a replug until you turn it on again. It is
+    remembered by its hardware MAC, so it stays off even if its interface is renamed.
+  - **New Wi-Fi settings** don't switch it back on.
+  - **Reconnect, Rotate MAC and Kill connections** are refused while it is off.
+  - If it is the only working adapter, the confirmation warns that the LAN will have no
+    internet.
+  - **Turn on:** connects it again with a fresh random MAC.
+
 ## 0.12.0 (2026-12-07)
 - **SSH:** install.sh installs the OpenSSH server, switches it on (also on every boot)
   and prints the `ssh` command at the end. SSH is reachable from the LAN only: MultiWAN's
