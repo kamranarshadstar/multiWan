@@ -1121,9 +1121,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     zone = persist_firewalld_zone(cfg.lan_iface, runner, DbLogger(db, "bootstrap"))
     if zone:
         db.set_build_check("firewalld_zone", "ok", f"{cfg.lan_iface} in zone '{zone}' (permanent)")
-    fw = open_lan_tcp_port(cfg.lan_iface, cfg.lan_ip, cfg.ui_port, runner, DbLogger(db, "bootstrap"))
+    def open_lan_ports() -> List[str]:
+        """Web UI, and SSH when an SSH server is installed: reachable from the LAN port only
+        (MultiWAN's own firewall already drops everything arriving from the Wi-Fi WANs)."""
+        ports = [cfg.ui_port] + ([22] if runner.which("sshd") and cfg.ui_port != 22 else [])
+        done: List[str] = []
+        for port in ports:
+            done = open_lan_tcp_port(cfg.lan_iface, cfg.lan_ip, port, runner, DbLogger(db, "bootstrap")) or done
+        return done
+    fw = open_lan_ports()
     if fw:
-        db.set_build_check("web_ui_firewall", "ok", f"port {cfg.ui_port}/tcp allowed from {cfg.lan_iface} ({', '.join(fw)})")
+        db.set_build_check("web_ui_firewall", "ok", f"port {cfg.ui_port}/tcp{' and 22/tcp (SSH)' if runner.which('sshd') else ''} allowed from {cfg.lan_iface} ({', '.join(fw)})")
 
     lan = LanManager(cfg, runner, DbLogger(db, "lan"))
     lan.configure_interface()
@@ -1135,8 +1143,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     router.lan_auto = lan_auto
     router.bootstrap = boot
     router.allow_forward = lambda wan: allow_wan_forward(cfg.lan_iface, wan, runner, DbLogger(db, "bootstrap"))
-    router.open_ui_port = lambda: open_lan_tcp_port(cfg.lan_iface, cfg.lan_ip, cfg.ui_port, runner,
-                                                    DbLogger(db, "bootstrap"))
+    router.open_ui_port = open_lan_ports
     def release_interfaces(names: List[str]) -> None:
         """NetworkManager, systemd-networkd and ifupdown must all leave these interfaces alone."""
         blog = DbLogger(db, "bootstrap")

@@ -245,3 +245,35 @@ def test_ifupdown_stanzas_released(tmp_path):
 def test_every_need_has_a_package_for_every_manager(pm):
     for n in ss.NEEDS:
         assert n.packages.get(pm), (n.key, pm)
+
+
+class SshBox(Box):
+    def __init__(self, loadstates, **kw):
+        super().__init__(**kw)
+        self.provides["openssh-server"] = "sshd"
+        self.loadstates = loadstates
+
+    def run(self, args, input=None, timeout=30):
+        if list(args[:3]) == ["systemctl", "show", "-P"]:
+            self.history.append(list(args))
+            return CmdResult(0, self.loadstates.get(args[-1], "not-found") + "\n", "")
+        return super().run(args, input, timeout)
+
+
+def test_ssh_installed_and_switched_on(tmp_path):
+    put(tmp_path, "/run/systemd/system/.keep")
+    box = SshBox({"ssh.service": "masked"}, have=("systemctl",), installable={"openssh-server"})
+    setup = make(tmp_path, box)
+    setup.ensure_ssh()
+    assert "openssh-server" in box.installed
+    assert ["systemctl", "unmask", "ssh.service"] in box.history
+    assert ["systemctl", "enable", "--now", "ssh.service"] in box.history
+    assert setup.rep.rows[-1][0] == "ok"
+
+
+def test_ssh_unit_named_sshd_elsewhere(tmp_path):
+    put(tmp_path, "/run/systemd/system/.keep")
+    box = SshBox({"sshd.service": "loaded"}, have=("systemctl", "sshd"))
+    make(tmp_path, box, os_info={"id": "fedora"}, pm="dnf").ensure_ssh()
+    assert ["systemctl", "enable", "--now", "sshd.service"] in box.history
+    assert not any("install" in h for h in box.history)  # already installed

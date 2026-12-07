@@ -5,14 +5,17 @@
 # Options:
 #   --no-start     install and enable, but do not start now
 #   --keep-sleep   do not change lid-close / suspend behaviour on laptops
+#   --no-ssh       do not install / switch on the SSH server
 set -eu
 
 NO_START=0
 KEEP_SLEEP=0
+SETUP_ARGS=""
 for arg in "$@"; do
     case "$arg" in
         --no-start) NO_START=1 ;;
         --keep-sleep) KEEP_SLEEP=1 ;;
+        --no-ssh) SETUP_ARGS="$SETUP_ARGS --no-ssh" ;;
         *) echo "unknown option: $arg" >&2; exit 1 ;;
     esac
 done
@@ -88,7 +91,7 @@ fi
 # Packages, Wi-Fi firmware, conflicting services (stopped, masked, uninstalled), blocked
 # radios, kernel features and the current Wi-Fi credentials. See multiwan/setup_system.py.
 say "Preparing this machine"
-if ! PYTHONPATH=/opt/multiwan python3 -m multiwan.setup_system; then
+if ! PYTHONPATH=/opt/multiwan python3 -m multiwan.setup_system $SETUP_ARGS; then
     echo
     echo "Something MultiWAN can't run without is still missing (see FAIL above)." >&2
     echo "Fix it (usually: connect this machine to the internet) and run  sudo ./install.sh  again." >&2
@@ -144,6 +147,9 @@ if [ -s /var/lib/multiwan/lan_cidr ]; then
     echo "  MultiWAN is running."
     echo "  Ethernet LAN port : $(cat /var/lib/multiwan/lan_iface)"
     echo "  Web UI            : http://$IP:$PORT/   (from a device plugged into that port)"
+    if command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ]; then
+        echo "  SSH               : ssh ${SUDO_USER:-root}@$IP   (from the LAN only)"
+    fi
     echo "  Logs              : journalctl -u multiwan -f"
     # The restart briefly drops the Wi-Fi uplinks (new random MACs, new leases): wait for the
     # internet so a command chained after this one (e.g. git push) does not fail.

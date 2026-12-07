@@ -4,6 +4,12 @@ The running version is shown in the Web UI header and under Settings → About t
 installation. The version number is in `multiwan/__init__.py` and `pyproject.toml`
 (kept equal by a test); `install.sh` also records the exact git commit it installed.
 
+## 0.12.0 (2026-12-07)
+- **SSH:** install.sh installs the OpenSSH server, switches it on (also on every boot)
+  and prints the `ssh` command at the end. SSH is reachable from the LAN only: MultiWAN's
+  firewall drops everything arriving from the Wi-Fi WAN side, and when ufw or firewalld
+  is active, port 22 is opened on the LAN port only. `--no-ssh` skips it.
+
 ## 0.11.0 (2026-12-07)
 - **install.sh prepares a brand-new OS by itself** (new `multiwan/setup_system.py`,
   shown step by step on the terminal):

@@ -23,7 +23,10 @@ Steps, each reported on the terminal:
 5. Wi-Fi credentials: the network this machine is connected to right now is copied into
    MultiWAN, whatever manages it (NetworkManager, iwd, connman, netplan, ifupdown,
    wpa_supplicant), so the adapters can connect straight away.
-6. Wi-Fi radios are unblocked (rfkill), and the kernel is checked for the nftables
+6. SSH: the OpenSSH server is installed and switched on, so the router can be managed
+   from a computer on the LAN (``--no-ssh`` skips this). MultiWAN's firewall drops
+   everything arriving from the Wi-Fi WAN side, so SSH is not reachable from there.
+7. Wi-Fi radios are unblocked (rfkill), and the kernel is checked for the nftables
    features MultiWAN needs.
 
 Exit code 1 only if something MultiWAN can't run without is still missing.
@@ -102,6 +105,8 @@ NEEDS: List[Need] = [
          _same("util-linux", apt=["rfkill"], apk=["rfkill", "util-linux-misc"]), critical=False),
     Need("kmod", "loading kernel modules", _bin("modprobe"), _same("kmod"), critical=False),
 ]
+SSH_NEED = Need("openssh-server", "remote terminal access (SSH) from the LAN", _bin("sshd"),
+                _same("openssh-server", pacman=["openssh"], apk=["openssh"]), critical=False)
 
 # Wi-Fi chip vendors: PCI wireless controllers (class 0x0280) and USB devices.
 VENDORS = {
@@ -437,6 +442,40 @@ class SystemSetup:
         if not found:
             self.rep.add("ok", "nothing conflicting installed")
 
+    # ------------------------------------------------------------------ SSH
+    def ensure_ssh(self) -> None:
+        self.rep.step("SSH (remote terminal from the LAN)")
+        if not SSH_NEED.present(self.r) and self.pm and not self.r.dry_run:
+            self.install_first(SSH_NEED.packages.get(self.pm, []))
+        if not SSH_NEED.present(self.r):
+            self.rep.add("warn", "OpenSSH server", "could not be installed; install "
+                         + " or ".join(SSH_NEED.packages.get(self.pm, ["openssh-server"])) + " by hand")
+            return
+        if self.r.dry_run:
+            self.rep.add("info", "OpenSSH server", "installed; would be switched on")
+            return
+        if self.r.which("systemctl") and os.path.isdir(self.p("/run/systemd/system")):
+            # Debian/Ubuntu call it ssh, everyone else sshd. Ubuntu 22.10+ starts it from ssh.socket.
+            for unit in ("ssh.service", "sshd.service"):
+                load = self.r.run(["systemctl", "show", "-P", "LoadState", unit], timeout=10).out.strip()
+                if load == "masked":
+                    self.r.run(["systemctl", "unmask", unit], timeout=15)
+                elif load != "loaded":
+                    continue
+                res = self.r.run(["systemctl", "enable", "--now", unit], timeout=60)
+                if res.ok:
+                    self.rep.add("ok", "OpenSSH server", f"running and starts on every boot ({unit})")
+                else:
+                    self.rep.add("warn", "OpenSSH server", f"could not start {unit}: {(res.err or res.out).strip()[-150:]}")
+                return
+            self.rep.add("warn", "OpenSSH server", "installed, but no ssh/sshd service was found")
+        elif self.r.which("rc-update"):  # Alpine / OpenRC
+            self.r.run(["rc-update", "add", "sshd", "default"], timeout=15)
+            self.r.run(["rc-service", "sshd", "start"], timeout=60)
+            self.rep.add("ok", "OpenSSH server", "switched on (OpenRC)")
+        else:
+            self.rep.add("warn", "OpenSSH server", "installed; start sshd by hand (no systemd running)")
+
     # --------------------------------------------------------- Wi-Fi radios
     def unblock_wifi(self) -> None:
         self.rep.step("Wi-Fi radios")
@@ -603,6 +642,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--db", default="/var/lib/multiwan/multiwan.db")
     ap.add_argument("--state-dir", default="/var/lib/multiwan")
     ap.add_argument("--skip-firmware", action="store_true")
+    ap.add_argument("--no-ssh", action="store_true", help="do not install / switch on the SSH server")
     args = ap.parse_args(argv)
     if os.geteuid() != 0 and not args.dry_run:
         print("run as root (sudo)", file=sys.stderr)
@@ -627,6 +667,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         guard = Guard(runner, DbLogger(db, "guard"), os.path.join(args.state_dir, "guard.json"),
                       lambda: guard_settings(db), my_unit="")
         setup.sweep_conflicts(guard)
+    if not args.no_ssh:
+        setup.ensure_ssh()
     setup.unblock_wifi()
     setup.check_kernel()
     setup.import_wifi(db)
