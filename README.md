@@ -192,6 +192,10 @@ UI's bind guard, CSRF protection and password masking.
   programs that fight MultiWAN for the LAN's DHCP/DNS ports, the Web UI port or its Wi-Fi
   adapters. NetworkManager, systemd and SSH are never touched. It can be switched off, or
   limited to masking without uninstalling.
+- `install.sh` prepares a fresh OS by itself: it installs what is missing (including
+  Wi-Fi firmware), fixes the package sources if needed, removes conflicting services,
+  copies the current Wi-Fi network and checks the kernel. Run it again any time;
+  it only changes what is missing.
 - **Boss mode** (on by default): only MultiWAN's own child processes may serve the LAN or
   drive its interfaces. Another LAN router is taken over automatically, anything else
   listening on the LAN address is stopped and NetworkManager is made to let go of

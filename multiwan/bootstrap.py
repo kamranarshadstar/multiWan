@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -79,6 +80,10 @@ def detect_os(os_release: str = "/etc/os-release") -> Dict[str, str]:
             info["name"] = v
         elif k == "VERSION_ID":
             info["version"] = v
+        elif k == "ID_LIKE":
+            info["id_like"] = v
+        elif k == "VERSION_CODENAME":
+            info["codename"] = v
     return info
 
 
@@ -260,6 +265,83 @@ def persist_nm_unmanaged(names: List[str], runner: Runner, log, conf_dir: str = 
         runner.run(["nmcli", "general", "reload", "conf"], timeout=10)
     log.info(f"NetworkManager will permanently ignore: {', '.join(wanted)}")
     return True
+
+
+NETWORKD_DIR = "/etc/systemd/network"
+NETWORKD_NAME = "00-multiwan-unmanaged.network"
+
+
+def persist_networkd_unmanaged(names: List[str], runner: Runner, log, net_dir: str = NETWORKD_DIR) -> bool:
+    """systemd-networkd (Ubuntu/netplan servers, Raspberry Pi OS...) must not run DHCP or
+    wpa_supplicant on MultiWAN's interfaces. networkd uses the first matching .network file,
+    so a 00- file wins over netplan's 10-netplan-*. Returns True if the file changed."""
+    if runner.dry_run or not os.path.isdir(os.path.dirname(net_dir)):
+        return False
+    path = os.path.join(net_dir, NETWORKD_NAME)
+    existing: List[str] = []
+    for line in read_file(path).splitlines():
+        if line.startswith("Name="):
+            existing = line.split("=", 1)[1].split()
+    wanted = sorted(set(existing) | set(names))
+    content = ("# Managed by multiwan: systemd-networkd must not touch the router's interfaces.\n"
+               "# Delete this file (and run: networkctl reload) to give them back.\n"
+               f"[Match]\nName={' '.join(wanted)}\n\n[Link]\nUnmanaged=yes\n")
+    if read_file(path) == content.strip():
+        return False
+    networkd_used = (runner.which("networkctl") and runner.which("systemctl") and
+                     runner.run(["systemctl", "is-enabled", "systemd-networkd"], timeout=10).out.strip() == "enabled")
+    if not networkd_used and not existing:
+        return False
+    try:
+        write_file(path, content)
+    except OSError as exc:
+        log.warning(f"could not write {path}: {exc}")
+        return False
+    runner.run(["networkctl", "reload"], timeout=15)
+    log.info(f"systemd-networkd will permanently ignore: {', '.join(wanted)}")
+    return True
+
+
+IFUPDOWN_FILE = "/etc/network/interfaces"
+_STANZA_RE = re.compile(r"^(auto|allow-[\w-]+|iface|mapping|source|source-directory)\b")
+
+
+def release_ifupdown(names: List[str], log, path: str = IFUPDOWN_FILE) -> List[str]:
+    """Comment out /etc/network/interfaces stanzas for MultiWAN's interfaces so ifupdown
+    stops starting DHCP / wpa_supplicant on them at boot. A backup is kept next to the file.
+    Returns the interfaces released."""
+    text = read_file(path)
+    if not text:
+        return []
+    out, released, inside = [], set(), False
+    for line in text.splitlines():
+        m = _STANZA_RE.match(line.strip())
+        if m:
+            words = line.split()
+            inside = False
+            if words[0] == "iface" and len(words) > 1 and words[1] in names:
+                inside = True
+                released.add(words[1])
+            elif words[0] == "auto" or words[0].startswith("allow-"):
+                keep = [w for w in words[1:] if w not in names]
+                if len(keep) != len(words) - 1:
+                    released.update(w for w in words[1:] if w in names)
+                    out.append(f"# {line}  # multiwan")
+                    if keep:
+                        out.append(" ".join([words[0]] + keep))
+                    continue
+        if inside:
+            out.append(f"# {line}  # multiwan" if line.strip() else line)
+        else:
+            out.append(line)
+    if not released:
+        return []
+    bak = path + ".multiwan-bak"
+    if not os.path.exists(bak):
+        write_file(bak, text + "\n")
+    write_file(path, "\n".join(out) + "\n")
+    log.info(f"ifupdown no longer configures {', '.join(sorted(released))} (backup: {bak})")
+    return sorted(released)
 
 
 def persist_firewalld_zone(iface: str, runner: Runner, log) -> str:

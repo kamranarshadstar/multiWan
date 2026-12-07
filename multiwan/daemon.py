@@ -31,7 +31,8 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
 from .guard import Guard
-from .bootstrap import Bootstrap, allow_wan_forward, open_lan_tcp_port, persist_firewalld_zone, persist_nm_unmanaged
+from .bootstrap import (Bootstrap, allow_wan_forward, open_lan_tcp_port, persist_firewalld_zone,
+                        persist_networkd_unmanaged, persist_nm_unmanaged, release_ifupdown)
 from .config import Config, load_config
 from .balancer import (KILL_SEC, MIN_REWEIGHT_SEC, TrafficMeter, capacity_mbps, quantize,
                        significant_change, spare_mbps)
@@ -1136,7 +1137,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     router.allow_forward = lambda wan: allow_wan_forward(cfg.lan_iface, wan, runner, DbLogger(db, "bootstrap"))
     router.open_ui_port = lambda: open_lan_tcp_port(cfg.lan_iface, cfg.lan_ip, cfg.ui_port, runner,
                                                     DbLogger(db, "bootstrap"))
-    router.nm_persist = lambda names: persist_nm_unmanaged(names, runner, DbLogger(db, "bootstrap"))
+    def release_interfaces(names: List[str]) -> None:
+        """NetworkManager, systemd-networkd and ifupdown must all leave these interfaces alone."""
+        blog = DbLogger(db, "bootstrap")
+        persist_nm_unmanaged(names, runner, blog)
+        persist_networkd_unmanaged(names, runner, blog)
+        if not runner.dry_run:
+            release_ifupdown(names, blog)
+    router.nm_persist = release_interfaces
     router.guard = Guard(runner, DbLogger(db, "guard"), os.path.join(cfg.state_dir, "guard.json"),
                          lambda: guard_settings(db))
 

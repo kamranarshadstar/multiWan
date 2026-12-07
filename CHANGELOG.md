@@ -4,6 +4,35 @@ The running version is shown in the Web UI header and under Settings → About t
 installation. The version number is in `multiwan/__init__.py` and `pyproject.toml`
 (kept equal by a test); `install.sh` also records the exact git commit it installed.
 
+## 0.11.0 (2026-12-07)
+- **install.sh prepares a brand-new OS by itself** (new `multiwan/setup_system.py`,
+  shown step by step on the terminal):
+  - **Package manager:** waits for apt/dpkg when unattended-upgrades is running (common
+    at first boot) and finishes an interrupted dpkg run. On Debian installed from a
+    disc/USB stick it switches the package source from the disc to the network mirror.
+  - **Required programs:** installs iproute2, nftables, conntrack, iw, dnsmasq,
+    wpa_supplicant, a DHCP client, git, CA certificates, ping, the Wi-Fi regulatory
+    database, rfkill and kmod. Alternative package names are tried per distribution
+    (apt, dnf, yum, pacman, zypper, apk).
+  - **Wi-Fi firmware** for the adapters that are plugged in (Intel, Realtek,
+    Atheros/Qualcomm, MediaTek/Ralink, Broadcom). On Debian the non-free-firmware section
+    is switched on when needed. USB adapters are re-plugged in software to load it; PCI
+    cards need one reboot.
+  - **Conflicting services:** iwd, connman and installed-but-idle DHCP/DNS servers are
+    stopped, masked and uninstalled with the conflict guard's safety rules. Servers
+    running on the LAN right now are taken over by the daemon, which imports their
+    settings first. A DNS resolver serving only this machine is kept.
+  - **Wi-Fi radios** that are switched off in software are switched on.
+  - **Kernel check:** confirms the kernel supports the nftables features MultiWAN needs.
+  - **Current Wi-Fi network:** copied from NetworkManager, iwd, connman, netplan,
+    ifupdown or wpa_supplicant, so the adapters connect straight away on servers without
+    NetworkManager too.
+  - The install stops with a clear message only if something MultiWAN can't run without
+    is still missing.
+- systemd-networkd (netplan) and ifupdown are now told to leave MultiWAN's interfaces
+  alone, as NetworkManager already was: a `00-multiwan-unmanaged.network` file, and the
+  interfaces' stanzas commented out in /etc/network/interfaces (with a backup).
+
 ## 0.10.0 (2026-12-07)
 - **Boss mode** (conflict guard, Health tab), on by default: MultiWAN is the boss of the
   network and only its own child processes may serve the LAN or drive its interfaces.

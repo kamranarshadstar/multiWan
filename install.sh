@@ -21,33 +21,38 @@ done
 SRC=$(cd "$(dirname "$0")" && pwd)
 say() { printf '\n==> %s\n' "$*"; }
 
-# ---------------------------------------------------------------- packages
-# Installed now, while this machine still has internet through its normal connection.
-say "Installing required packages"
-HAVE_ALL=1
-for c in python3 ip nft conntrack iw wpa_supplicant; do command -v "$c" >/dev/null || HAVE_ALL=0; done
-if [ "${MULTIWAN_AUTO_UPDATE:-0}" = 1 ] && [ "$HAVE_ALL" -eq 1 ]; then
-    echo "  automatic update: required packages already present"
-elif command -v apt-get >/dev/null; then
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update -q
-    apt-get install -y -q --no-install-recommends python3 iproute2 nftables conntrack iw \
-        dnsmasq-base wpasupplicant udhcpc
-elif command -v dnf >/dev/null; then
-    dnf install -y python3 iproute nftables conntrack-tools iw dnsmasq wpa_supplicant dhcpcd
-elif command -v yum >/dev/null; then
-    yum install -y python3 iproute nftables conntrack-tools iw dnsmasq wpa_supplicant dhclient
-elif command -v pacman >/dev/null; then
-    pacman -Sy --noconfirm --needed python iproute2 nftables conntrack-tools iw dnsmasq wpa_supplicant dhcpcd
-elif command -v zypper >/dev/null; then
-    zypper --non-interactive install python3 iproute2 nftables conntrack-tools iw dnsmasq wpa_supplicant dhcpcd
-elif command -v apk >/dev/null; then
-    apk add python3 iproute2 nftables conntrack-tools iw dnsmasq wpa_supplicant busybox
-else
-    echo "No supported package manager found; the daemon will report missing packages in the Web UI." >&2
+# ---------------------------------------------------------------- python3
+# Everything else is checked and installed by multiwan.setup_system (below), which needs
+# python3 first. Installed now, while this machine still has internet through its normal
+# connection.
+if ! command -v python3 >/dev/null || ! python3 -c 'import sqlite3' 2>/dev/null; then
+    say "Installing python3"
+    if command -v apt-get >/dev/null; then
+        export DEBIAN_FRONTEND=noninteractive
+        # Debian installed from a disc/USB stick only lists the "cdrom": use the network mirror.
+        if grep -qE '^[[:space:]]*deb[[:space:]]+(\[[^]]*\][[:space:]]+)?cdrom:' /etc/apt/sources.list 2>/dev/null; then
+            [ -e /etc/apt/sources.list.multiwan-bak ] || cp /etc/apt/sources.list /etc/apt/sources.list.multiwan-bak
+            sed -i -E 's/^([[:space:]]*deb[[:space:]]+(\[[^]]*\][[:space:]]+)?cdrom:.*)$/# \1  # disabled by multiwan/' /etc/apt/sources.list
+            CODE=$(. /etc/os-release; echo "${VERSION_CODENAME:-}")
+            if ! grep -qsE '^[[:space:]]*(deb[[:space:]]|Types:)' /etc/apt/sources.list /etc/apt/sources.list.d/* && [ -n "$CODE" ]; then
+                printf '%s\n' "# Added by multiwan" \
+                    "deb http://deb.debian.org/debian $CODE main non-free-firmware" \
+                    "deb http://deb.debian.org/debian $CODE-updates main non-free-firmware" \
+                    "deb http://security.debian.org/debian-security $CODE-security main non-free-firmware" >> /etc/apt/sources.list
+            fi
+        fi
+        apt-get -o DPkg::Lock::Timeout=600 update -q || true
+        apt-get -o DPkg::Lock::Timeout=600 install -y -q --no-install-recommends python3
+    elif command -v dnf >/dev/null; then dnf install -y python3
+    elif command -v yum >/dev/null; then yum install -y python3
+    elif command -v pacman >/dev/null; then pacman -Syu --noconfirm --needed python
+    elif command -v zypper >/dev/null; then zypper --non-interactive install python3
+    elif command -v apk >/dev/null; then apk add python3
+    fi
 fi
-command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 1; }
+command -v python3 >/dev/null || { echo "python3 is required and could not be installed (is this machine online?)" >&2; exit 1; }
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' || { echo "python3 >= 3.8 required" >&2; exit 1; }
+python3 -c 'import sqlite3' 2>/dev/null || { echo "python3 has no sqlite3 module; install your distribution's python3 sqlite package" >&2; exit 1; }
 
 # ---------------------------------------------------------------- files
 say "Installing MultiWAN to /opt/multiwan"
@@ -79,6 +84,17 @@ else
     sed -i 's#"lan_cidr": *"10\.50\.0\.1/24"#"lan_cidr": "auto"#' /etc/multiwan/multiwan.json
 fi
 
+# ---------------------------------------------------------------- prerequisites
+# Packages, Wi-Fi firmware, conflicting services (stopped, masked, uninstalled), blocked
+# radios, kernel features and the current Wi-Fi credentials. See multiwan/setup_system.py.
+say "Preparing this machine"
+if ! PYTHONPATH=/opt/multiwan python3 -m multiwan.setup_system; then
+    echo
+    echo "Something MultiWAN can't run without is still missing (see FAIL above)." >&2
+    echo "Fix it (usually: connect this machine to the internet) and run  sudo ./install.sh  again." >&2
+    exit 1
+fi
+
 # ---------------------------------------------------------------- laptops: never sleep
 if [ "$KEEP_SLEEP" -eq 0 ] && { ls /proc/acpi/button/lid/* >/dev/null 2>&1 || ls -d /sys/class/power_supply/BAT* >/dev/null 2>&1; }; then
     say "Laptop detected: keep running with the lid closed and never suspend"
@@ -99,40 +115,10 @@ EOF
 fi
 
 # ---------------------------------------------------------------- service
-if ! command -v systemctl >/dev/null; then
-    echo "No systemd found. Start manually:  PYTHONPATH=/opt/multiwan python3 -m multiwan.daemon"
+if ! command -v systemctl >/dev/null || [ ! -d /run/systemd/system ]; then
+    echo "systemd is not running here. Start manually:  PYTHONPATH=/opt/multiwan python3 -m multiwan.daemon"
     exit 0
 fi
-# ---------------------------------------------------------------- Wi-Fi credentials
-# Copy the Wi-Fi this machine is connected to right now into the router, so its adapters
-# connect immediately and internet is not lost when MultiWAN takes over the Wi-Fi.
-if command -v nmcli >/dev/null; then
-    UUID=$(nmcli -t -f UUID,TYPE connection show --active 2>/dev/null | awk -F: '$2=="802-11-wireless"{print $1; exit}')
-    if [ -n "$UUID" ]; then
-        SSID=$(nmcli -s -g 802-11-wireless.ssid connection show "$UUID" 2>/dev/null)
-        KEYMGMT=$(nmcli -s -g 802-11-wireless-security.key-mgmt connection show "$UUID" 2>/dev/null)
-        PSK=$(nmcli -s -g 802-11-wireless-security.psk connection show "$UUID" 2>/dev/null)
-        FREQ=$(nmcli -t -f ACTIVE,FREQ device wifi 2>/dev/null | awk -F: '$1=="yes"{print $2+0; exit}')
-        case "$KEYMGMT" in ""|none|wpa-psk|sae) ok=1 ;; *) ok=0 ;; esac
-        if [ -n "$SSID" ] && [ "$ok" -eq 1 ]; then
-            BAND=any; [ "${FREQ:-0}" -ge 5000 ] && BAND=5ghz
-            PYTHONPATH=/opt/multiwan python3 - "$SSID" "$PSK" "$BAND" <<'PY' || echo "  Could not copy the current Wi-Fi settings; enter them in the Web UI."
-import sys
-from multiwan.db import Database
-ssid, psk, band = sys.argv[1:4]
-db = Database("/var/lib/multiwan/multiwan.db")
-db.init_schema()
-if not db.get_wifi_config().get("ssid"):
-    db.set_wifi_config(ssid, psk, band, 86400, 900)
-    db.log("info", "install", f"using the current Wi-Fi '{ssid}' ({band}) for the router adapters")
-    print(f"  Router will join your current Wi-Fi '{ssid}' ({band}); change it any time in the Web UI.")
-PY
-        elif [ -n "$SSID" ]; then
-            echo "  Current Wi-Fi '$SSID' uses $KEYMGMT; enter Wi-Fi settings in the Web UI after install."
-        fi
-    fi
-fi
-
 say "Enabling the multiwan service (starts on every boot)"
 install -m 0644 "$SRC/systemd/multiwan.service" /etc/systemd/system/multiwan.service
 install -m 0644 "$SRC/systemd/multiwan-update.service" /etc/systemd/system/multiwan-update.service
