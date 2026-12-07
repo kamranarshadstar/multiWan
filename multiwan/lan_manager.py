@@ -539,10 +539,27 @@ class LanManager:
         lan = [self.cfg.lan_ip]
         while not port_listeners(self.r, 67, True, lan) and time.monotonic() < deadline:
             time.sleep(0.2)
-        self._checked_external = False
         self.next_start = 0.0
+        self._checked_external = True
+        self._detect_external_lan_services()  # hand control to them right away
         self.log.info("gave LAN DHCP and DNS back to " + ", ".join(units))
         return True, "started " + ", ".join(units) + " again; MultiWAN no longer runs DHCP/DNS on the LAN"
+
+    def retry_full_dns(self) -> None:
+        """Port 53 was freed (e.g. by the conflict guard): leave DHCP-only mode."""
+        if not self.dhcp_only:
+            return
+        self.dhcp_only = self.dns_on_lan_ip = False
+        self.problem = ""
+        if self.running():
+            self._restart_now = True
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.next_start = 0.0
+        self.log.info("DNS port 53 is free again; dnsmasq restarting with DNS")
 
     def apply_dhcp_settings(self, settings: dict) -> None:
         """New DHCP settings from the Web UI: regenerate and restart our dnsmasq if it runs."""

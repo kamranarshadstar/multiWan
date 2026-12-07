@@ -30,6 +30,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
+from .guard import Guard
 from .bootstrap import Bootstrap, allow_wan_forward, open_lan_tcp_port, persist_firewalld_zone, persist_nm_unmanaged
 from .config import Config, load_config
 from .balancer import (KILL_SEC, MIN_REWEIGHT_SEC, TrafficMeter, capacity_mbps, quantize,
@@ -166,6 +167,8 @@ class Router:
         self.nm_persist: Optional[Callable[[List[str]], object]] = None
         self._nm_names: set = set()
         self._host_dns: Dict[str, tuple] = {}
+        self.guard = None  # multiwan.guard.Guard, set by main()
+        self._guard_snap = ""
         self.bootstrap: Optional[Bootstrap] = None
         self.open_ui_port: Optional[Callable[[], object]] = None
         self._diag_thread: Optional[threading.Thread] = None
@@ -723,7 +726,14 @@ class Router:
                     self.db.finish_action(act["id"], *self.take_over_lan())
                     continue
                 if name == "lan_giveback":
+                    restored = []
+                    if self.guard is not None:
+                        self.guard.suspend(180)  # don't fight the services we are bringing back
+                        restored = self.guard.restore()
                     ok, msg = self.lan.give_back()
+                    if restored:
+                        msg = "; ".join(restored) + ". " + msg
+                    self.publish_guard()
                     self.db.finish_action(act["id"], ok, msg)
                     continue
                 if name == "reapply":
@@ -755,6 +765,26 @@ class Router:
             except Exception as exc:
                 self.db.finish_action(act["id"], False, f"error: {exc!r}")
 
+    # ---------------------------------------------------------------- guard
+    def run_guard(self) -> None:
+        if self.guard is None:
+            return
+        guard_lan = bool(self.lan.took_over()) or not self.lan.external
+        found = self.guard.check(guard_lan, self.cfg.lan_ip, self.cfg.ui_port, list(self.adapters))
+        if any(c["kind"] == "port" and c["port"] == 53 for c in found):
+            self.lan.retry_full_dns()
+        self.publish_guard()
+
+    def publish_guard(self) -> None:
+        if self.guard is None:
+            return
+        st = self.guard.state()
+        snap = json.dumps({"settings": guard_settings(self.db), "masked": st["masked"],
+                           "removed": st["removed"], "events": st["events"][-30:]}, sort_keys=True)
+        if snap != self._guard_snap:
+            self._guard_snap = snap
+            self.db.set_state("guard", json.loads(snap))
+
     def take_over_lan(self) -> tuple:
         """Make MultiWAN's dnsmasq the LAN's DHCP + DNS server, importing the old server's
         address pool, lease time and fixed addresses so devices keep their addresses."""
@@ -771,6 +801,15 @@ class Router:
         ok, msg = self.lan.take_over()
         if not ok:
             return False, msg
+        if self.guard is not None and guard_settings(self.db).get("enabled", True):
+            st = self.guard.state()
+            for unit in self.lan.took_over().get("units", []):
+                self.guard.neutralize_unit(st, unit, "taken over by MultiWAN")
+            self.guard._save(st)
+            removed = [p["name"] for p in st["removed"]]
+            if removed:
+                msg += f" Uninstalled: {', '.join(removed)}."
+            self.publish_guard()
         if clean is not None:
             self.db.set_dhcp_config(clean)
             self._dhcp_updated = self.db.get_dhcp_config().get("updated_at")
@@ -988,6 +1027,7 @@ class Router:
             self.persist()
             self.sync_dhcp()
             self.lan.ensure_dnsmasq()
+            self.run_guard()
             self.supervise_web_ui(now)
             self.build_checks(now, bootstrap)
 
@@ -1084,6 +1124,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     router.open_ui_port = lambda: open_lan_tcp_port(cfg.lan_iface, cfg.lan_ip, cfg.ui_port, runner,
                                                     DbLogger(db, "bootstrap"))
     router.nm_persist = lambda names: persist_nm_unmanaged(names, runner, DbLogger(db, "bootstrap"))
+    router.guard = Guard(runner, DbLogger(db, "guard"), os.path.join(cfg.state_dir, "guard.json"),
+                         lambda: guard_settings(db))
 
     while not stop.is_set() and not router.restart_requested:
         started = time.monotonic()
@@ -1095,6 +1137,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     router.shutdown(teardown=not args.no_teardown)
     _lock_handle.close()
     return EXIT_RESTART if router.restart_requested else 0
+
+
+def guard_settings(db: Database) -> Dict:
+    return {"enabled": True, "remove_packages": True, **(db.get_state("guard_settings", {}) or {})}
 
 
 def resolve_lan_iface(cfg: Config, runner: Runner, db: Database, log, stop: threading.Event) -> Optional[str]:

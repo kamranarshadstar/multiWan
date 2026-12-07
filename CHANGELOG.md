@@ -4,6 +4,24 @@ The running version is shown in the Web UI header and under Settings → About t
 installation. The version number is in `multiwan/__init__.py` and `pyproject.toml`
 (kept equal by a test); `install.sh` also records the exact git commit it installed.
 
+## 0.9.0 (2026-12-07)
+- **Conflict guard** (Health tab), on by default. Every 20 s it looks for programs fighting
+  MultiWAN:
+  - anything else on the LAN's DHCP (67) or DNS (53) port while MultiWAN runs the LAN
+    services. An existing LAN router you chose to keep is left alone;
+  - anything else on the Web UI port;
+  - Wi-Fi or DHCP clients on MultiWAN's Wi-Fi adapters, and iwd or connman.
+
+  It stops each one, then stops, disables and **masks** its service so nothing can start it
+  again. It then **uninstalls its package**, but only known DNS, DHCP or Wi-Fi-manager
+  packages, and only when an apt or pacman dry run shows nothing else would be removed.
+  NetworkManager, systemd, SSH, D-Bus, dnsmasq-base, wpa_supplicant and the DHCP clients
+  are never touched. Every action is listed on the Health tab. Package removal can be
+  turned off separately.
+- "Let MultiWAN run DHCP & DNS" now also masks the old services and uninstalls their
+  packages. **Give back** reinstalls the packages and unmasks the services first.
+- When the guard frees port 53, dnsmasq leaves DHCP-only mode and answers DNS again.
+
 ## 0.8.0 (2026-12-07)
 - MultiWAN's dnsmasq can now be the LAN's DNS server as well as its DHCP server when another
   setup (e.g. lan-router's dnsmasq + unbound) was serving the LAN. LAN & DHCP tab →
