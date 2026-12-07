@@ -129,3 +129,16 @@ def test_rejected_candidate_is_not_installed(world):
     u.verify_candidate = lambda c: (False, "tests failed")
     assert u.check() == "rejected"
     assert ("backup",) not in world["calls"]
+
+
+def test_nonzero_install_exit_but_healthy_is_kept(world):
+    """install.sh exiting non-zero after a good install must not roll back a healthy version."""
+    u, db = world["u"], world["db"]
+    world["commit"]("1.1.0")
+    db.set_state("update_settings", {"auto": True, "window": "any"})
+    real_run = u.run
+    u.run = lambda args, **kw: (1, "done") if args[:1] == ["sh"] else real_run(args, **kw)
+    u.verify_running = lambda c: (True, "fine")
+    assert u.check() == "updated"
+    assert ("restore",) not in world["calls"]
+    assert "exit 1" in db.get_state("update")["message"]

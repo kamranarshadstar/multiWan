@@ -306,12 +306,16 @@ class Updater:
         rc, out = self.run(["sh", os.path.join(SRC_DIR, "install.sh")], cwd=SRC_DIR, timeout=900,
                            env={"MULTIWAN_AUTO_UPDATE": "1"})
         self.say(out[-4000:])
-        if rc == 0:
-            ok, why = self.verify_running(latest)
-        else:
-            ok, why = False, f"install.sh failed (exit {rc}): {out[-300:]}"
+        # What counts is whether the new version is running healthy; install.sh's exit code
+        # alone is not enough to throw away a working install (or keep a broken one).
+        ok, why = self.verify_running(latest)
+        note = "" if rc == 0 else f" (install.sh reported exit {rc}: {out.strip().splitlines()[-1][:120] if out.strip() else ''})"
+        if not ok and rc != 0:
+            why = f"install.sh failed (exit {rc}) and {why}"
         if ok:
-            self.publish(result="updated", message=f"updated to v{version} ({short})", available=False,
+            if rc != 0:
+                self.event("warning", f"install.sh for {short} exited {rc}, but the new version is running healthy; keeping it")
+            self.publish(result="updated", message=f"updated to v{version} ({short}){note}", available=False,
                          installed_commit=short, installed_version=version, updated_at=time.time(), changes=[])
             self.event("info", f"update to v{version} ({short}) installed and verified: {why}")
             return "updated"

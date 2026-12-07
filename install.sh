@@ -167,8 +167,9 @@ if [ -s /var/lib/multiwan/lan_cidr ]; then
         if getent hosts github.com >/dev/null 2>&1; then echo "back (after ${i}s)"; break; fi
         sleep 1; i=$((i + 1))
     done
-    [ $i -ge 90 ] && echo "not back after 90s; check the Web UI"
+    if [ $i -ge 90 ]; then echo "not back after 90s; check the Web UI"; fi
 else
     echo "MultiWAN started but has not found a wired Ethernet port yet."
     echo "Plug in an Ethernet cable/adapter; it is picked up automatically. Logs: journalctl -u multiwan -f"
 fi
+exit 0

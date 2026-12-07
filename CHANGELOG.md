@@ -4,6 +4,14 @@ The running version is shown in the Web UI header and under Settings → About t
 installation. The version number is in `multiwan/__init__.py` and `pyproject.toml`
 (kept equal by a test); `install.sh` also records the exact git commit it installed.
 
+## 0.7.1 (2026-12-07)
+- Fix: install.sh exited with status 1 after a successful install (a trailing
+  `[ test ] && echo`), so `sudo ./install.sh && git push` never pushed and the automatic
+  updater rolled back a good update. It now ends with `exit 0`.
+- Updater: decides on rollback by whether the new version is running healthy, not on
+  install.sh's exit code alone; a non-zero exit with a healthy result is kept and logged.
+- install.sh waits for the internet to come back before finishing (from 54b0b5a).
+
 ## 0.7.0 (2026-12-07)
 - Load balancing tab: Automatic (signal + free speed, optionally ignoring current load),
   Equal, or Manual weights (1-10 per adapter); enable/disable each adapter for new

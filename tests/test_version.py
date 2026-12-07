@@ -31,3 +31,10 @@ def test_falls_back_to_git_or_unknown(tmp_path):
     info = build_info(str(tmp_path / "missing.json"))
     assert info["version"] == multiwan.__version__
     assert info["commit"] == "" or re.fullmatch(r"[0-9a-f]{4,40}", info["commit"])
+
+
+def test_install_sh_exits_zero_at_the_end():
+    """A trailing `[ test ] && cmd` makes the script exit 1 when the test is false, so
+    'sudo ./install.sh && git push' never pushes and the updater rolls back a good install."""
+    lines = [l.strip() for l in open(os.path.join(ROOT, "install.sh")) if l.strip() and not l.strip().startswith("#")]
+    assert lines[-1] == "exit 0"
