@@ -404,3 +404,52 @@ def test_web_ui_probe_recovers_counter(env, monkeypatch):
         r.supervise_web_ui(clock())
         clock.advance(dmod.WEB_PROBE_SEC)
     assert len(started) == 1 and not started[0].terminated  # alternating failures never add up
+
+
+class _BossLan(FakeLan):
+    """A LAN with another router (lan-router) on it."""
+    external = True
+
+    def __init__(self):
+        super().__init__()
+        self.rec, self.calls = {}, []
+
+    def took_over(self): return self.rec
+    def imported_settings(self): return {}
+    def retry_full_dns(self): pass
+
+    def take_over(self):
+        self.calls.append("take_over")
+        self.rec, self.external = {"units": ["lan-router-dnsmasq.service"]}, False
+        return True, "taken over"
+
+    def give_back(self):
+        self.calls.append("give_back")
+        self.rec, self.external = {}, True
+        return True, "given back"
+
+
+class _StubGuard:
+    def __init__(self): self.args = []
+    def check(self, *a): self.args.append(a); return []
+    def state(self): return {"masked": [], "removed": [], "events": []}
+    def neutralize_unit(self, st, unit, reason): pass
+    def _save(self, st): pass
+    def suspend(self, s): pass
+    def restore(self): return []
+
+
+def test_boss_mode_takes_the_lan_over_and_give_back_turns_it_off(env):
+    r, db, clock, *_ = env()
+    r.lan = lan = _BossLan()
+    r.guard = guard = _StubGuard()
+    r.run_guard()
+    assert lan.calls == ["take_over"]
+    assert guard.args[-1][0] is True and guard.args[-1][-1] == r.cfg.lan_iface  # owns the LAN ports now
+    db.queue_action("lan_giveback", "")
+    r.process_actions(clock())
+    assert lan.calls == ["take_over", "give_back"]
+    assert db.get_state("guard_settings")["boss"] is False
+    r._boss_retry = 0
+    r.run_guard()
+    assert lan.calls == ["take_over", "give_back"]  # the other router stays, as asked

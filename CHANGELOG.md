@@ -4,6 +4,22 @@ The running version is shown in the Web UI header and under Settings → About t
 installation. The version number is in `multiwan/__init__.py` and `pyproject.toml`
 (kept equal by a test); `install.sh` also records the exact git commit it installed.
 
+## 0.10.0 (2026-12-07)
+- **Boss mode** (conflict guard, Health tab), on by default: MultiWAN is the boss of the
+  network and only its own child processes may serve the LAN or drive its interfaces.
+  - "Its children" means processes in MultiWAN's own systemd services. A program
+    pretending to be MultiWAN (for example by using its run directory) is no longer let
+    through.
+  - Another LAN router (e.g. lan-router) is taken over automatically, with its address
+    pool, lease time and fixed addresses imported.
+  - Anything else listening on the LAN address, on any port, is stopped and its service
+    masked.
+  - DHCP clients on the LAN port are stopped.
+  - If NetworkManager picks up a MultiWAN interface again, it is told to let go.
+  - Core system services (systemd, NetworkManager, SSH, D-Bus) are still never stopped,
+    and only the known DNS/DHCP/Wi-Fi-manager packages are ever uninstalled.
+  - **Give back** turns boss mode off, so the other router can stay.
+
 ## 0.9.0 (2026-12-07)
 - **Conflict guard** (Health tab), on by default. Every 20 s it looks for programs fighting
   MultiWAN:

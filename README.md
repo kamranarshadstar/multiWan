@@ -192,6 +192,10 @@ UI's bind guard, CSRF protection and password masking.
   programs that fight MultiWAN for the LAN's DHCP/DNS ports, the Web UI port or its Wi-Fi
   adapters. NetworkManager, systemd and SSH are never touched. It can be switched off, or
   limited to masking without uninstalling.
+- **Boss mode** (on by default): only MultiWAN's own child processes may serve the LAN or
+  drive its interfaces. Another LAN router is taken over automatically, anything else
+  listening on the LAN address is stopped and NetworkManager is made to let go of
+  MultiWAN's interfaces.
 - To give the interfaces back to NetworkManager, delete
   `/etc/NetworkManager/conf.d/99-multiwan.conf` and run `nmcli general reload`.
 - The Web UI has no login. It is reachable only from the Ethernet LAN, so anyone on that

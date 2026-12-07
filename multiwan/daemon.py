@@ -169,6 +169,7 @@ class Router:
         self._host_dns: Dict[str, tuple] = {}
         self.guard = None  # multiwan.guard.Guard, set by main()
         self._guard_snap = ""
+        self._boss_retry = 0.0
         self.bootstrap: Optional[Bootstrap] = None
         self.open_ui_port: Optional[Callable[[], object]] = None
         self._diag_thread: Optional[threading.Thread] = None
@@ -731,6 +732,10 @@ class Router:
                         self.guard.suspend(180)  # don't fight the services we are bringing back
                         restored = self.guard.restore()
                     ok, msg = self.lan.give_back()
+                    if guard_settings(self.db).get("boss"):
+                        # Giving the LAN back means another router is wanted: boss mode would undo it.
+                        self.db.set_state("guard_settings", {**guard_settings(self.db), "boss": False})
+                        msg += " Boss mode is now off."
                     if restored:
                         msg = "; ".join(restored) + ". " + msg
                     self.publish_guard()
@@ -769,8 +774,16 @@ class Router:
     def run_guard(self) -> None:
         if self.guard is None:
             return
+        gs = guard_settings(self.db)
+        if (gs.get("enabled") and gs.get("boss") and self.lan.external and not self.lan.took_over()
+                and not self.r.dry_run and time.monotonic() >= self._boss_retry):
+            # Boss mode: another router is serving the LAN -> take it over, settings and all.
+            self._boss_retry = time.monotonic() + 600
+            ok, msg = self.take_over_lan()
+            (self.log.warning if ok else self.log.error)(f"boss mode: LAN take-over: {msg}")
         guard_lan = bool(self.lan.took_over()) or not self.lan.external
-        found = self.guard.check(guard_lan, self.cfg.lan_ip, self.cfg.ui_port, list(self.adapters))
+        found = self.guard.check(guard_lan, self.cfg.lan_ip, self.cfg.ui_port, list(self.adapters),
+                                 self.cfg.lan_iface)
         if any(c["kind"] == "port" and c["port"] == 53 for c in found):
             self.lan.retry_full_dns()
         self.publish_guard()
@@ -1140,7 +1153,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 def guard_settings(db: Database) -> Dict:
-    return {"enabled": True, "remove_packages": True, **(db.get_state("guard_settings", {}) or {})}
+    return {"enabled": True, "remove_packages": True, "boss": True, **(db.get_state("guard_settings", {}) or {})}
 
 
 def resolve_lan_iface(cfg: Config, runner: Runner, db: Database, log, stop: threading.Event) -> Optional[str]:

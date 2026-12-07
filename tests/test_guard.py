@@ -15,8 +15,9 @@ NM_DNSMASQ = 'UNCONN 0 0 0.0.0.0:67 0.0.0.0:* users:(("dnsmasq",pid=777,fd=4))\n
 class Machine(FakeRunner):
     """Simulated Debian/Ubuntu box: ss output, dpkg ownership, apt dry runs, systemctl."""
 
-    def __init__(self, ports, owners=None, removal=None):
-        super().__init__(which={"apt-get", "systemctl"})
+    def __init__(self, ports, owners=None, removal=None, nm=""):
+        super().__init__(which={"apt-get", "systemctl", "nmcli"})
+        self.nm = nm                # nmcli DEVICE:STATE lines
         self.ports = ports          # "sport = :53" -> ss output (udp and tcp share it here)
         self.owners = owners or {}  # file path -> package
         self.removal = removal or {}  # package -> packages apt would remove
@@ -25,6 +26,8 @@ class Machine(FakeRunner):
     def run(self, args, input=None, timeout=30):
         self.history.append(list(args))
         a = list(args)
+        if a[:2] == ["nmcli", "-t"]:
+            return CmdResult(0, self.nm, "")
         if a[0] == "ss":
             return CmdResult(0, self.ports.get(a[-1], ""), "")
         if a[0] == "systemctl" and a[1] == "show":
@@ -49,23 +52,24 @@ class Machine(FakeRunner):
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     units = {945: "unbound.service", 777: "NetworkManager.service", 501: "session-2.scope",
-             502: "ifup@wlan0.service"}
+             502: "ifup@wlan0.service", 800: "multiwan.service", 801: "multiwan-web.service",
+             802: "lighttpd.service", 803: "session-2.scope"}
     procs = {}
     killed = []
     monkeypatch.setattr(g, "unit_of", lambda pid: units.get(pid, ""))
     monkeypatch.setattr(g, "_cmdline", lambda pid: procs.get(pid, ("", []))[1])
     monkeypatch.setattr(g, "_proc_name", lambda pid: procs.get(pid, ("", []))[0])
     monkeypatch.setattr(g.os, "kill", lambda pid, sig: killed.append(pid))
-    settings = {"enabled": True, "remove_packages": True}
+    settings = {"enabled": True, "remove_packages": True, "boss": True}
 
-    def make(ports, **kw):
+    def make(ports, my_unit="", **kw):
         proc_root = tmp_path / "proc"
         proc_root.mkdir(exist_ok=True)
         for pid in procs:
             (proc_root / str(pid)).mkdir(exist_ok=True)
         m = Machine(ports, **kw)
         guard = g.Guard(m, NullLog(), str(tmp_path / "guard.json"), lambda: settings,
-                        proc_root=str(proc_root), pkg_manager="apt")
+                        proc_root=str(proc_root), pkg_manager="apt", my_unit=my_unit)
         return guard, m
     return make, procs, killed, settings
 
@@ -109,8 +113,9 @@ def test_guard_off_does_nothing(env):
     assert guard.check(True, "192.168.50.254", 8080, []) == [] and not m.masked
 
 
-def test_kept_lan_router_is_respected(env):
-    make, *_ = env
+def test_kept_lan_router_is_respected_when_boss_mode_is_off(env):
+    make, procs, killed, settings = env
+    settings["boss"] = False
     guard, m = make({"sport = :53": UNBOUND})
     assert guard.check(False, "192.168.50.254", 8080, []) == []  # user chose to keep it
     assert not m.masked
@@ -162,3 +167,55 @@ def test_protected_packages_are_never_removed(env):
     guard.pm = "pacman"
     guard.remove_package(st, "dnsmasq")  # on Arch the dnsmasq package IS the binary MultiWAN needs
     assert not m.removed
+
+
+# ------------------------------------------------------------------ boss mode
+LAN_SS = {
+    "-lnpt": ('LISTEN 0 0 192.168.50.254:8080 0.0.0.0:* users:(("python3",pid=801,fd=5))\n'   # our Web UI
+              'LISTEN 0 0 192.168.50.254:80 0.0.0.0:* users:(("lighttpd",pid=802,fd=4))\n'    # foreign, LAN only
+              'LISTEN 0 0 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=900,fd=3))\n'),             # wildcard: not LAN-only
+    "-lnpu": 'UNCONN 0 0 192.168.50.254:53 0.0.0.0:* users:(("dnsmasq",pid=800,fd=6))\n',      # our dnsmasq
+}
+
+
+def test_boss_mode_only_multiwan_children_may_serve_the_lan(env):
+    make, procs, killed, _ = env
+    procs.update({800: ("dnsmasq", ["dnsmasq", "--conf-file=/run/multiwan/dnsmasq.conf"]),
+                  801: ("python3", ["python3", "-m", "multiwan.web_ui"]),
+                  802: ("lighttpd", ["lighttpd", "-D"])})
+    guard, m = make(LAN_SS, my_unit="multiwan.service",
+                    owners={"/lib/systemd/system/lighttpd.service": "lighttpd"})
+    found = guard.check(False, "192.168.50.254", 8080, [], "eth0")  # even with "keep" chosen
+    assert {c["name"] for c in found} == {"lighttpd"}
+    assert m.masked == {"lighttpd.service"}
+    assert not m.removed  # lighttpd is not on the removable list: masked, kept installed
+
+
+def test_boss_mode_ignores_a_process_pretending_to_be_multiwan(env):
+    make, procs, killed, _ = env
+    procs.update({803: ("udhcpc", ["udhcpc", "-i", "wlan0", "-p", "/run/multiwan/dhcp-wlan0.pid"]),  # not our cgroup
+                  800: ("udhcpc", ["udhcpc", "-i", "wlan1", "-p", "/run/multiwan/dhcp-wlan1.pid"])})  # ours
+    guard, m = make({}, my_unit="multiwan.service")
+    found = guard.check(True, "192.168.50.254", 8080, ["wlan0", "wlan1"], "eth0")
+    assert [c["pid"] for c in found] == [803] and killed == [803]
+
+
+def test_boss_mode_stops_dhcp_clients_on_the_lan_port(env):
+    make, procs, killed, settings = env
+    procs.update({803: ("dhclient", ["dhclient", "eth0"]),
+                  501: ("wpa_supplicant", ["wpa_supplicant", "-ieth0", "-c", "/etc/8021x.conf"])})  # 802.1X: left alone
+    guard, m = make({}, my_unit="multiwan.service")
+    assert [c["pid"] for c in guard.check(True, "192.168.50.254", 8080, [], "eth0")] == [803]
+    settings["boss"] = False
+    guard.next_check = 0
+    assert guard.check(True, "192.168.50.254", 8080, [], "eth0") == []
+
+
+def test_boss_mode_takes_interfaces_back_from_networkmanager(env):
+    make, *_ = env
+    guard, m = make({}, my_unit="multiwan.service",
+                    nm="eth0:connected\nwlan0:unmanaged\nwlan1:disconnected\nwlan9:connected\n")
+    guard.check(True, "192.168.50.254", 8080, ["wlan0", "wlan1"], "eth0")
+    sets = sorted(h[3] for h in m.history if h[:3] == ["nmcli", "device", "set"])
+    assert sets == ["eth0", "wlan1"]  # wlan9 is not MultiWAN's
+    assert any("NetworkManager had picked up wlan1" in e["what"] for e in guard.state()["events"])

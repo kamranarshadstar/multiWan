@@ -114,7 +114,7 @@ def status_payload(db: Database, lan_iface: str = "") -> dict:
         "update_settings": update_settings(db),
         "balance_settings": db.get_state("balance_settings", None) or {},
         "guard": dict(db.get_state("guard", {}) or {},
-                      settings={"enabled": True, "remove_packages": True, **(db.get_state("guard_settings", {}) or {})}),
+                      settings={"enabled": True, "remove_packages": True, "boss": True, **(db.get_state("guard_settings", {}) or {})}),
         "wifi_config": {
             "ssid": cfg.get("ssid", ""),
             "psk_set": bool(cfg.get("psk")),
@@ -274,12 +274,13 @@ class Handler(BaseHTTPRequestHandler):
             self.db.log("info", "web_ui", f"automatic updates {'on' if auto else 'off'}, window {s['window']}")
             return self._json(200, {"ok": True, "settings": update_settings(self.db)})
         if path == "/api/guard/settings":
-            on, rm = data.get("enabled"), data.get("remove_packages")
-            if not isinstance(on, bool) or not isinstance(rm, bool):
-                return self._json(400, {"error": "enabled and remove_packages must be true/false"})
-            self.db.set_state("guard_settings", {"enabled": on, "remove_packages": rm})
+            on, rm, boss = data.get("enabled"), data.get("remove_packages"), data.get("boss", True)
+            if not all(isinstance(v, bool) for v in (on, rm, boss)):
+                return self._json(400, {"error": "enabled, remove_packages and boss must be true/false"})
+            self.db.set_state("guard_settings", {"enabled": on, "remove_packages": rm, "boss": boss})
             self.db.log("info", "web_ui", f"conflict guard {'on' if on else 'off'}, "
-                                          f"package removal {'on' if rm else 'off'} (from {self.client_address[0]})")
+                                          f"package removal {'on' if rm else 'off'}, boss mode {'on' if boss else 'off'} "
+                                          f"(from {self.client_address[0]})")
             return self._json(200, {"ok": True})
         if path == "/api/actions":
             action, target = str(data.get("action", "")), str(data.get("target", ""))

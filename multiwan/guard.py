@@ -8,6 +8,20 @@ Every ``CHECK_SEC`` it looks for:
 * Wi-Fi / DHCP clients (wpa_supplicant, dhclient, dhcpcd, udhcpc) running on one of
   MultiWAN's Wi-Fi WAN adapters, and whole-system Wi-Fi managers (iwd, connman).
 
+**Boss mode** (on by default): MultiWAN is the boss of the network. Only its own children
+-- processes inside the ``multiwan*.service`` cgroups -- may serve the LAN or drive its
+interfaces. In this mode the guard also:
+
+* treats the LAN DHCP/DNS ports as MultiWAN's even when another LAN router is installed
+  (the daemon takes the LAN over automatically);
+* stops anything else listening on the LAN address itself, on any port;
+* stops DHCP clients on the LAN port;
+* tells NetworkManager to let go of any MultiWAN interface it has picked up again.
+
+Membership is decided by cgroup, not by command line, so a stray program can't pass itself
+off as MultiWAN. Core system services (systemd, NetworkManager, SSH, D-Bus...) are never
+stopped, whatever they bind to.
+
 For each conflict it stops the program, then stops, disables and masks its systemd unit
 (so nothing can start it again), then uninstalls its package -- but only packages on
 REMOVABLE, only if a dry run shows nothing else would be removed with it, and never
@@ -50,6 +64,14 @@ WIFI_MANAGERS = {"iwd": "iwd.service", "connmand": "connman.service"}
 OURS = "/run/multiwan"
 
 
+def _ppid(pid: int) -> int:
+    stat = read_file(f"/proc/{pid}/stat")
+    try:
+        return int(stat.rsplit(")", 1)[1].split()[1])
+    except (IndexError, ValueError):
+        return 0
+
+
 def _proc_name(pid: int) -> str:
     return read_file(f"/proc/{pid}/comm")
 
@@ -74,13 +96,16 @@ _SS_USER_RE = re.compile(r'\("([^"]+)",pid=(\d+)')
 
 class Guard:
     def __init__(self, runner: Runner, log, state_path: str, settings: Callable[[], Dict],
-                 proc_root: str = "/proc", pkg_manager: Optional[str] = None):
+                 proc_root: str = "/proc", pkg_manager: Optional[str] = None,
+                 my_unit: Optional[str] = None):
         self.r = runner
         self.log = log
         self.state_path = state_path
         self.settings = settings  # -> {"enabled": bool, "remove_packages": bool}
         self.proc_root = proc_root
         self.pm = pkg_manager if pkg_manager is not None else self._detect_pm()
+        self.my_pid = os.getpid()
+        self.my_unit = unit_of(self.my_pid) if my_unit is None else my_unit
         self.next_check = 0.0
         self.suspended_until = 0.0
         self.last_seen: Dict[str, float] = {}
@@ -116,26 +141,75 @@ class Guard:
     def suspend(self, seconds: float) -> None:
         self.suspended_until = time.monotonic() + seconds
 
+    # --------------------------------------------------------- ownership
+    @property
+    def strict(self) -> bool:
+        """Running under systemd: MultiWAN's children are exactly its cgroups' processes."""
+        return self.my_unit.startswith("multiwan")
+
+    def is_ours(self, pid: int, args: Optional[List[str]] = None) -> bool:
+        if self.strict:
+            return unit_of(pid).startswith("multiwan")
+        # Started by hand (development): our descendants, or a helper using our run directory.
+        p = pid
+        for _ in range(64):
+            if p == self.my_pid:
+                return True
+            p = _ppid(p)
+            if p <= 1:
+                break
+        args = _cmdline(pid) if args is None else args
+        return any(OURS in a or "multiwan" in a for a in args)
+
     # --------------------------------------------------------- detection
+    def _listen(self, udp: bool, filt: Optional[str] = None):
+        """(host, port, name, pid, local) for listening sockets."""
+        cmd = ["ss", "-H", "-lnp" + ("u" if udp else "t")] + ([filt] if filt else [])
+        for line in self.r.run(cmd, timeout=5).out.splitlines():
+            toks = line.split()
+            local = toks[3] if len(toks) > 3 else ""
+            host, _, port = local.rpartition(":")
+            host = host.split("%")[0].strip("[]")
+            for name, pid in _SS_USER_RE.findall(line):
+                yield host, int(port) if port.isdigit() else 0, name, int(pid), local
+
     def port_conflicts(self, ports: List[tuple], lan_ip: str) -> List[Dict]:
         """[(port, udp)] -> processes bound to lan_ip or a wildcard on them that are not ours."""
         out = []
         for port, udp in ports:
-            res = self.r.run(["ss", "-H", "-lnp" + ("u" if udp else "t"), f"sport = :{port}"], timeout=5)
-            for line in res.out.splitlines():
-                toks = line.split()
-                local = toks[3] if len(toks) > 3 else ""
-                host = local.rsplit(":", 1)[0].split("%")[0].strip("[]")
-                if host not in ("0.0.0.0", "*", "", "::", lan_ip):
-                    continue
-                for name, pid in _SS_USER_RE.findall(line):
+            for host, _p, name, pid, local in self._listen(udp, f"sport = :{port}"):
+                if host in ("0.0.0.0", "*", "", "::", lan_ip):
                     out.append({"kind": "port", "port": port, "proto": "udp" if udp else "tcp",
-                                "name": name, "pid": int(pid), "where": local})
+                                "name": name, "pid": pid, "where": local})
         return out
 
-    def wifi_conflicts(self, ifaces: List[str]) -> List[Dict]:
+    def lan_ip_conflicts(self, lan_ip: str) -> List[Dict]:
+        """Boss mode: anything listening on the LAN address itself, whatever the port."""
         out = []
-        if not ifaces:
+        for udp in (True, False):
+            for host, port, name, pid, local in self._listen(udp):
+                if host == lan_ip:
+                    out.append({"kind": "port", "port": port, "proto": "udp" if udp else "tcp",
+                                "name": name, "pid": pid, "where": local})
+        return out
+
+    def nm_conflicts(self, ifaces: List[str]) -> List[str]:
+        """MultiWAN interfaces NetworkManager is managing again."""
+        if not ifaces or not self.r.which("nmcli"):
+            return []
+        res = self.r.run(["nmcli", "-t", "-f", "DEVICE,STATE", "device", "status"], timeout=10)
+        out = []
+        for line in res.out.splitlines() if res.ok else []:
+            dev, _, state = line.partition(":")
+            if dev in ifaces and state and not state.startswith("unmanaged"):
+                out.append(dev)
+        return out
+
+    def wifi_conflicts(self, ifaces: List[str], dhcp_only: Optional[List[str]] = None) -> List[Dict]:
+        """Wi-Fi managers, and Wi-Fi/DHCP clients on ``ifaces`` (DHCP clients only on ``dhcp_only``)."""
+        out = []
+        dhcp_only = [i for i in (dhcp_only or []) if i]
+        if not ifaces and not dhcp_only:
             return out
         try:
             pids = [int(p) for p in os.listdir(self.proc_root) if p.isdigit()]
@@ -144,14 +218,13 @@ class Guard:
         for pid in pids:
             name = _proc_name(pid)
             args = _cmdline(pid)
-            if not args or any(OURS in a for a in args):
+            if not args or not (name in WIFI_MANAGERS or name in WIFI_CLIENTS) or self.is_ours(pid, args):
                 continue
             if name in WIFI_MANAGERS and not (name == "iwd" and self.nm_backend_iwd):
                 out.append({"kind": "wifi-manager", "name": name, "pid": pid, "where": "all Wi-Fi devices"})
                 continue
-            if name not in WIFI_CLIENTS:
-                continue
-            hit = [i for i in ifaces if i in args or f"-i{i}" in args
+            watch = ifaces + (dhcp_only if name != "wpa_supplicant" else [])
+            hit = [i for i in watch if i in args or f"-i{i}" in args
                    or any(a.startswith("-i") and a[2:] == i for a in args)]
             if hit:
                 out.append({"kind": "wifi-client", "name": name, "pid": pid, "where": hit[0]})
@@ -256,22 +329,30 @@ class Guard:
                     self.remove_package(st, pkg)
 
     # -------------------------------------------------------------- loop
-    def check(self, guard_lan: bool, lan_ip: str, ui_port: int, wifi_ifaces: List[str]) -> List[Dict]:
-        """Run one scan if due. ``guard_lan``: MultiWAN owns LAN DHCP/DNS right now."""
+    def check(self, guard_lan: bool, lan_ip: str, ui_port: int, wifi_ifaces: List[str],
+              lan_iface: str = "") -> List[Dict]:
+        """Run one scan if due. ``guard_lan``: MultiWAN owns LAN DHCP/DNS right now
+        (always true in boss mode)."""
         now = time.monotonic()
         cfg = self.settings()
         if self.r.dry_run or not cfg.get("enabled", True) or now < self.next_check or now < self.suspended_until:
             return []
         self.next_check = now + CHECK_SEC
-        conflicts = self.wifi_conflicts(wifi_ifaces)
+        boss = cfg.get("boss", True)
+        conflicts = self.wifi_conflicts(wifi_ifaces, [lan_iface] if boss else [])
         ports = [(ui_port, False)]
-        if guard_lan:
+        if guard_lan or boss:
             ports += [(67, True), (53, True), (53, False)]
-        conflicts += [c for c in self.port_conflicts(ports, lan_ip)
-                      if not any(OURS in a or "multiwan" in a for a in _cmdline(c["pid"]))]
-        if not conflicts:
+        conflicts += [c for c in self.port_conflicts(ports, lan_ip) if not self.is_ours(c["pid"])]
+        if boss:
+            conflicts += [c for c in self.lan_ip_conflicts(lan_ip) if not self.is_ours(c["pid"])]
+        nm = self.nm_conflicts(wifi_ifaces + ([lan_iface] if lan_iface else [])) if boss else []
+        if not conflicts and not nm:
             return []
         st = self.state()
+        for dev in nm:
+            res = self.r.run(["nmcli", "device", "set", dev, "managed", "no"], timeout=10)
+            self._event(st, f"NetworkManager had picked up {dev} again; told it to leave {dev} to MultiWAN", res.ok)
         seen = set()
         for c in conflicts:
             if c["pid"] in seen:

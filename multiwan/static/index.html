@@ -251,12 +251,17 @@ details.rep summary::-webkit-details-marker{display:none}
     <div class="card">
       <div class="pad row between"><h2>Conflict guard</h2>
         <div class="row"><label class="row mut"><input type="checkbox" id="g-on"> Watch for conflicts</label>
-        <label class="row mut"><input type="checkbox" id="g-rm"> Uninstall conflicting packages</label></div></div>
+        <label class="row mut"><input type="checkbox" id="g-rm"> Uninstall conflicting packages</label>
+        <label class="row mut"><input type="checkbox" id="g-boss"> Boss mode</label></div></div>
       <div class="pad help" style="padding-top:0">Every 20 s MultiWAN looks for programs fighting it: anything else on the LAN's DHCP/DNS ports
         or the Web UI port, and Wi-Fi/DHCP clients or Wi-Fi managers on its Wi-Fi adapters. It stops them, masks their service so nothing
         can start it again and, if allowed, uninstalls their package (only known DNS/DHCP/Wi-Fi-manager packages, and only when nothing
         else would be removed with them). System programs such as NetworkManager, systemd and SSH are never touched.
-        <b>Give back</b> on the LAN &amp; DHCP tab reinstalls and unmasks everything.</div>
+        <b>Give back</b> on the LAN &amp; DHCP tab reinstalls and unmasks everything.<br>
+        <b>Boss mode:</b> MultiWAN is the boss of the network and only its own child processes may serve the LAN or drive its
+        interfaces. Another LAN router is taken over automatically, anything else listening on the LAN address is stopped, DHCP
+        clients on the LAN port are stopped and NetworkManager is told to let go of MultiWAN's interfaces. Giving the LAN back turns
+        boss mode off.</div>
       <div class="kv" id="g-sum" style="padding-top:0"></div>
       <table class="tbl"><colgroup><col style="width:170px"><col></colgroup>
         <thead><tr><th>When</th><th>What the guard did</th></tr></thead><tbody id="g-events"></tbody></table>
@@ -575,10 +580,11 @@ function killButton(a, killing){
 }
 const checkGroup = k => k.startsWith("pkg") ? "Packages" : k.startsWith("sysctl") ? "Kernel settings" : k.startsWith("conflict") ? "Conflicts" : "Router";
 function renderGuard(){
-  const g = status.guard || {}, set = g.settings || {enabled: true, remove_packages: true};
+  const g = status.guard || {}, set = g.settings || {enabled: true, remove_packages: true, boss: true};
   if (document.activeElement !== $("#g-on")) $("#g-on").checked = !!set.enabled;
   if (document.activeElement !== $("#g-rm")) $("#g-rm").checked = !!set.remove_packages;
-  $("#g-rm").disabled = !set.enabled;
+  if (document.activeElement !== $("#g-boss")) $("#g-boss").checked = !!set.boss;
+  $("#g-rm").disabled = $("#g-boss").disabled = !set.enabled;
   setHTML($("#g-sum"), [["Masked services", (g.masked || []).join(", ") || "none"],
     ["Uninstalled packages", (g.removed || []).map(p => p.name).join(", ") || "none"]]
     .map(([k, v]) => `<span>${k}</span><span class="mono">${esc(v)}</span>`).join(""));
@@ -587,10 +593,10 @@ function renderGuard(){
     : '<tr><td colspan="2" class="empty">No conflicts found so far.</td></tr>');
 }
 async function saveGuard(){
-  try { await post("/api/guard/settings", {enabled: $("#g-on").checked, remove_packages: $("#g-rm").checked}); toast("Conflict guard settings saved."); refreshStatus() }
+  try { await post("/api/guard/settings", {enabled: $("#g-on").checked, remove_packages: $("#g-rm").checked, boss: $("#g-boss").checked}); toast("Conflict guard settings saved."); refreshStatus() }
   catch (err) { toast("Error: " + err.message, true) }
 }
-$("#g-on").addEventListener("change", saveGuard); $("#g-rm").addEventListener("change", saveGuard);
+$("#g-on").addEventListener("change", saveGuard); $("#g-rm").addEventListener("change", saveGuard); $("#g-boss").addEventListener("change", saveGuard);
 function renderChecks(){
   const only = $("#issues-only").checked, rank = {fail:0, warn:1, info:2, ok:3};
   const rows = status.build_checks.filter(c => !only || c.status === "fail" || c.status === "warn");
