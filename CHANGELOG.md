@@ -4,6 +4,13 @@ The running version is shown in the Web UI header and under Settings → About t
 installation. The version number is in `multiwan/__init__.py` and `pyproject.toml`
 (kept equal by a test); `install.sh` also records the exact git commit it installed.
 
+## 0.7.2 (2026-12-07)
+- Fix: the Web UI stopped answering after a while ("Too many open files", empty page).
+  Each request left a database connection open; they are now closed when the request
+  ends.
+- Self-repair: the daemon checks every 30 s that the Web UI actually answers. After 3
+  failed checks in a row it restarts it, even if the process is still running, and logs why.
+
 ## 0.7.1 (2026-12-07)
 - Fix: install.sh exited with status 1 after a successful install (a trailing
   `[ test ] && echo`), so `sudo ./install.sh && git push` never pushed and the automatic

@@ -337,3 +337,70 @@ def test_kill_connections(env):
     assert a.mark in net.flushed and a.kill_until == 0
     spec = {w.iface: w for w in net.last_specs}
     assert spec["wlan1"].balanced and spec["wlan1"].kill_sec == 0
+
+
+class _Proc:
+    def __init__(self):
+        self.terminated = self.killed = False
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+        self.returncode = -15
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+def test_hung_web_ui_is_restarted(env, monkeypatch):
+    """A Web UI process that is alive but fails every request is restarted after a few
+    failed checks in a row; a single failed check is not enough."""
+    from multiwan import daemon as dmod
+    r, db, clock, *_ = env()
+    del r.supervise_web_ui  # use the real one
+    started = []
+
+    def popen(*a, **k):
+        started.append(_Proc())
+        return started[-1]
+
+    monkeypatch.setattr(dmod.subprocess, "Popen", popen)
+    probe = {"ok": True}
+    r.web_probe = lambda: (probe["ok"], "" if probe["ok"] else "empty reply from server")
+    r.supervise_web_ui(clock())
+    assert len(started) == 1
+    probe["ok"] = False
+    for _ in range(dmod.WEB_PROBE_FAILS - 1):
+        clock.advance(dmod.WEB_PROBE_SEC)
+        r.supervise_web_ui(clock())
+    assert not started[0].terminated  # not yet: could be a one-off hiccup
+    clock.advance(dmod.WEB_PROBE_SEC)
+    r.supervise_web_ui(clock())
+    assert started[0].terminated
+    clock.advance(10)
+    probe["ok"] = True
+    r.supervise_web_ui(clock())
+    assert len(started) == 2  # a fresh one was started
+    logs = " ".join(m for _, m in r.log.lines)
+    assert "not answering" in logs
+
+
+def test_web_ui_probe_recovers_counter(env, monkeypatch):
+    from multiwan import daemon as dmod
+    r, db, clock, *_ = env()
+    del r.supervise_web_ui
+    started = []
+    monkeypatch.setattr(dmod.subprocess, "Popen", lambda *a, **k: started.append(_Proc()) or started[-1])
+    seq = iter([False, True] * 10)
+    r.web_probe = lambda: (next(seq), "timeout")
+    for _ in range(12):
+        r.supervise_web_ui(clock())
+        clock.advance(dmod.WEB_PROBE_SEC)
+    assert len(started) == 1 and not started[0].terminated  # alternating failures never add up

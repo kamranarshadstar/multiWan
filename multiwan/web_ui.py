@@ -163,6 +163,15 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def handle(self):
+        # ThreadingHTTPServer runs each connection on a new thread, and Database keeps one
+        # SQLite connection per thread. Close it when the thread's work is done: left to the
+        # garbage collector, they pile up until the process runs out of file handles.
+        try:
+            super().handle()
+        finally:
+            self.db.close()
+
     def do_GET(self):  # noqa: N802
         path = urlparse(self.path)
         if path.path in ("/", "/index.html"):

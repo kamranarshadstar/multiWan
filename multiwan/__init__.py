@@ -1,3 +1,3 @@
 """MultiWAN: IPv4-only multi-Wi-Fi-WAN Linux router with an Ethernet-only Web UI."""
 
-__version__ = "0.7.1"
+__version__ = "0.7.2"

@@ -57,6 +57,8 @@ LINK_CHECK_SEC = 5
 ASSOC_GRACE_SEC = 20
 METRICS_SEC = 5
 BUILD_CHECK_SEC = 60
+WEB_PROBE_SEC = 30  # how often the daemon checks that the Web UI actually answers
+WEB_PROBE_FAILS = 3  # failed checks in a row before a running-but-broken Web UI is restarted
 FIREWALL_RECHECK_EVERY = 5  # build-check rounds between Web UI firewall re-checks
 HEALTHCHECK_WINDOW_SEC = 30
 HEALTHCHECK_RETRY_SEC = 3
@@ -154,6 +156,9 @@ class Router:
         self._persisted: Dict[str, tuple] = {}
         self.web_proc: Optional[subprocess.Popen] = None
         self.web_restart_at = 0.0
+        self.web_probe: Callable[[], tuple] = self._probe_web_ui
+        self.web_probe_at = 0.0
+        self.web_probe_fails = 0
         self.lan_auto = False
         self.lan_missing_since: Optional[float] = None
         self.next_lan_check = 0.0
@@ -873,14 +878,62 @@ class Router:
             self.nm_persist(sorted(self._nm_names))
 
     # ---------------------------------------------------------------- web ui
-    def supervise_web_ui(self, now: float) -> None:
-        if self.r.dry_run or (self.web_proc and self.web_proc.poll() is None):
+    def _probe_web_ui(self) -> tuple:
+        """(ok, reason): does the Web UI answer a request that reads the database?"""
+        import http.client
+        c = http.client.HTTPConnection(self.cfg.lan_ip, self.cfg.ui_port, timeout=5)
+        try:
+            c.request("GET", "/api/status")
+            resp = c.getresponse()
+            resp.read()
+            return resp.status == 200, f"HTTP {resp.status}"
+        except (OSError, http.client.HTTPException) as exc:
+            return False, str(exc) or type(exc).__name__
+        finally:
+            c.close()
+
+    def check_web_ui(self, now: float) -> None:
+        """Self-repair: a Web UI process can be alive yet unable to answer (e.g. out of file
+        handles). Restart it after WEB_PROBE_FAILS failed checks in a row."""
+        if now < self.web_probe_at:
             return
+        self.web_probe_at = now + WEB_PROBE_SEC
+        ok, why = self.web_probe()
+        if ok:
+            if self.web_probe_fails >= 2:
+                self.log.info("web UI is answering again")
+            self.web_probe_fails = 0
+            return
+        self.web_probe_fails += 1
+        self.log.warning(f"web UI check failed ({self.web_probe_fails}/{WEB_PROBE_FAILS}): {why}")
+        if self.web_probe_fails < WEB_PROBE_FAILS:
+            return
+        self.log.error(f"web UI is running but not answering ({why}); restarting it")
+        self.web_probe_fails = 0
+        proc = self.web_proc
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        self.web_restart_at = 0.0  # start the new one right away
+
+    def supervise_web_ui(self, now: float) -> None:
+        if self.r.dry_run:
+            return
+        if self.web_proc and self.web_proc.poll() is None:
+            self.check_web_ui(now)
+            if self.web_proc.poll() is None:
+                return
         if now < self.web_restart_at or not self.lan.has_ip():
             return
         if self.web_proc is not None:
             self.log.error(f"web UI exited with code {self.web_proc.returncode}; restarting")
         self.web_restart_at = now + 5
+        self.web_probe_at = now + WEB_PROBE_SEC  # give the new process time to start
+        self.web_probe_fails = 0
         self.web_proc = subprocess.Popen(
             [sys.executable, "-m", "multiwan.web_ui", "--db", self.cfg.db_path,
              "--bind", self.cfg.lan_ip, "--port", str(self.cfg.ui_port), "--lan-iface", self.cfg.lan_iface],

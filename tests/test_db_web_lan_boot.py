@@ -237,3 +237,24 @@ def test_balance_api(db, server):
     assert st == 400
     st, _ = _req(server, "POST", "/api/actions", {"action": "kill", "target": "wlan0"}, hdr)
     assert st == 200
+
+
+def test_web_ui_does_not_leak_db_connections(db, server):
+    """Each request runs on its own thread; its SQLite connection must be closed when the
+    request ends, or the UI runs out of file handles ("Too many open files") after a while."""
+    import gc
+    import os
+
+    def fds():
+        return len(os.listdir("/proc/self/fd"))
+
+    gc.disable()  # the leak hid behind whenever the garbage collector happened to run
+    try:
+        for _ in range(5):
+            _req(server, "GET", "/api/status")
+        before = fds()
+        for _ in range(60):
+            assert _req(server, "GET", "/api/status")[0] == 200
+        assert fds() - before < 10
+    finally:
+        gc.enable()
