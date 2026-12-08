@@ -214,6 +214,9 @@ UI's bind guard, CSRF protection and password masking.
   MultiWAN's interfaces.
 - To give the interfaces back to NetworkManager, delete
   `/etc/NetworkManager/conf.d/99-multiwan.conf` and run `nmcli general reload`.
+- The Web UI keeps one WebSocket connection open to the router (`/ws` on the same port)
+  and receives all live data over it, so an open page shows up as a single connection in
+  the connection log. If a proxy blocks WebSockets it falls back to periodic requests.
 - The Web UI has no login. It is reachable only from the Ethernet LAN, so anyone on that
   LAN can change the Wi-Fi settings.
 - The router's own traffic (such as dnsmasq's upstream DNS queries) uses default routes in

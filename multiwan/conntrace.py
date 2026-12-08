@@ -839,6 +839,8 @@ def filters_from_query(q: Dict[str, List[str]]) -> Dict[str, Any]:
     for k in ("from", "to"):
         if g(k):
             f[k] = float(g(k))
+    if g("from_ago"):  # relative ("the last 60 s"), for live updates that keep moving
+        f["from"] = time.time() - min(float(g("from_ago")), 400 * 86400)
     for k in ("src", "dst"):
         if g(k):
             ipaddress.ip_address(g(k))

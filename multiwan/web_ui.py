@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -28,6 +29,8 @@ from .config import valid_iface
 from .conntrace import DEFAULT_SETTINGS as TRACE_DEFAULTS, TraceStore, filters_from_query, trace_db_path
 from .db import Database
 from .dhcp import parse_leases, validate_dhcp
+from .websocket import WebSocket, accept_key, valid_client_key
+from .ws_hub import READ_TIMEOUT_SEC, Hub, Session
 
 log = logging.getLogger("multiwan.web_ui")
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -135,14 +138,23 @@ def status_payload(db: Database, lan_iface: str = "") -> dict:
 class Handler(BaseHTTPRequestHandler):
     server_version = "multiwan"
     sys_version = ""
+    # HTTP/1.1: a browser keeps its connection open and reuses it (HTTP/1.0 closes it after
+    # every answer, which costs a new TCP connection per request). Idle ones close after 30 s.
+    protocol_version = "HTTP/1.1"
+    timeout = 30
     db: Database  # set on the subclass
     trace: TraceStore  # connection log (its own SQLite file)
+    hub: Hub  # live updates over WebSocket
     lan_iface: str = "eth0"
+    _capture: Optional[list] = None  # set when a request is answered over the WebSocket
 
     def log_message(self, fmt, *args):  # quieter access log
         log.debug("%s %s", self.address_string(), fmt % args)
 
     def _send(self, code: int, body: bytes, ctype: str) -> None:
+        if self._capture is not None:
+            self._capture.append((code, None))
+            return
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -156,7 +168,55 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _json(self, code: int, obj) -> None:
+        if self._capture is not None:
+            self._capture.append((code, obj))
+            return
         self._send(code, json.dumps(obj).encode(), "application/json")
+
+    @classmethod
+    def answer(cls, method: str, path: str, body, peer: str = "websocket"):
+        """Run one API request without HTTP (WebSocket requests and live updates) -> (code, obj)."""
+        v = cls.__new__(cls)
+        v._capture, v.path, v.client_address, v.headers = [], path, (peer, 0), {}
+        if method == "GET":
+            v.do_GET()
+        elif not isinstance(body, dict):
+            return 400, {"error": "body must be a JSON object"}
+        else:
+            v._post_route(urlparse(path).path, body)
+        return v._capture[0] if v._capture else (500, {"error": "no answer"})
+
+    def _websocket(self) -> None:
+        """Upgrade to a WebSocket: one long-lived connection for all live data and actions."""
+        self.close_connection = True
+        h = self.headers
+        origin = h.get("Origin")
+        key = h.get("Sec-WebSocket-Key", "")
+        if h.get("Upgrade", "").lower() != "websocket" or "upgrade" not in h.get("Connection", "").lower() \
+                or h.get("Sec-WebSocket-Version") != "13" or not valid_client_key(key):
+            return self._json(400, {"error": "WebSocket upgrade expected"})
+        if origin is None or urlparse(origin).netloc != h.get("Host", ""):
+            return self._json(403, {"error": "cross-origin WebSocket refused"})
+        peer = self.client_address[0]
+        ws = WebSocket(self.rfile, self.wfile)
+        session = Session(ws, self.hub, lambda m, p, b: type(self).answer(m, p, b, peer), peer)
+        if not self.hub.add_session(session):
+            return self._json(503, {"error": "too many open Web UI pages"})
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept_key(key))
+        self.end_headers()
+        self.wfile.flush()
+        self.connection.settimeout(READ_TIMEOUT_SEC)
+
+        def on_dead():
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        ws.on_dead = on_dead
+        session.run({"build": BUILD})
 
     def _same_origin(self) -> bool:
         """CSRF guard: state-changing requests must come from this page."""
@@ -180,7 +240,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802
         path = urlparse(self.path)
-        if path.path in ("/", "/index.html"):
+        if path.path == "/ws" and self._capture is None:
+            self._websocket()
+        elif path.path in ("/", "/index.html"):
             with open(os.path.join(STATIC_DIR, "index.html"), "rb") as fh:
                 self._send(200, fh.read(), "text/html; charset=utf-8")
         elif path.path == "/api/status":
@@ -245,7 +307,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path.path == "/api/connections/summary":
             q = parse_qs(path.query)
             try:
-                since = float(q.get("since", [str(time.time() - 86400)])[0])
+                since = (time.time() - float(q["since_ago"][0])) if q.get("since_ago") else \
+                    float(q.get("since", [str(time.time() - 86400)])[0])
             except ValueError:
                 return self._json(400, {"error": "invalid since"})
             summary = self.trace.summary(since) if os.path.exists(self.trace.path) else \
@@ -263,15 +326,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         if not self._same_origin():
+            self.close_connection = True  # the body was not read
             return self._json(403, {"error": "cross-origin request refused"})
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0 or length > MAX_BODY:
+            self.close_connection = True
             return self._json(413, {"error": "body too large"})
         try:
             data = json.loads(self.rfile.read(length) or b"{}")
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             return self._json(400, {"error": "invalid JSON"})
-        path = urlparse(self.path).path
+        if not isinstance(data, dict):
+            return self._json(400, {"error": "body must be a JSON object"})
+        self._post_route(urlparse(self.path).path, data)
+
+    def _post_route(self, path: str, data: dict) -> None:
         if path == "/api/wifi":
             try:
                 psk = data.get("psk")
@@ -377,8 +449,11 @@ class Handler(BaseHTTPRequestHandler):
 def make_server(db: Database, bind: str, port: int, lan_iface: str = "eth0") -> ThreadingHTTPServer:
     handler = type("BoundHandler", (Handler,), {"db": db, "lan_iface": lan_iface,
                                                 "trace": TraceStore(trace_db_path(db.path))})
+    handler.hub = Hub(lambda path: handler.answer("GET", path, None, "live"))
+    handler.hub.start()
     srv = ThreadingHTTPServer((bind, port), handler)
     srv.daemon_threads = True
+    srv.hub = handler.hub
     return srv
 
 

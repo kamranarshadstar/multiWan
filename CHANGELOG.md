@@ -4,6 +4,32 @@ The running version is shown in the Web UI header and under Settings → About t
 installation. The version number is in `multiwan/__init__.py` and `pyproject.toml`
 (kept equal by a test); `install.sh` also records the exact git commit it installed.
 
+## 0.16.0 (2026-12-08)
+- **The Web UI talks to the router over one long-lived WebSocket per page.** Before, the
+  page asked for new data about twice a second and the server closed the connection after
+  every answer (HTTP/1.0), so each question was a new TCP connection: about 7,000 an hour
+  per open page, all visible in the connection log. Now:
+  - **One connection, kept open:** the router pushes live speeds, status, actions, DHCP
+    and the connection log over it, and the page sends its requests, filter changes and
+    button actions on the same connection. The connection log shows it as one long
+    connection with its real data totals.
+  - **Only changes are sent.** Nothing is sent when nothing changed; the connection log
+    table receives only new or changed rows plus their order, not the whole table again.
+  - **Shared work:** one thread on the router computes each kind of update once per
+    interval and hands it to every open page, so more open pages do not mean more
+    database reads.
+  - **Robust:** heartbeats both ways (a silent connection is replaced within about a
+    minute), automatic reconnect with backoff after a restart or update (a "reconnecting…"
+    badge shows meanwhile), full resynchronisation after reconnecting, a bounded send
+    queue per page (a page that stops reading is disconnected, not buffered forever),
+    at most 32 pages, 64 KB messages, and the same-origin check as other changes.
+  - **Fallback:** if a proxy blocks WebSockets, the page asks every few seconds over one
+    reused connection and keeps trying the WebSocket every minute.
+- **HTTP/1.1 keep-alive** for everything else (page load, CSV export, API scripts): one
+  connection is reused for many requests and closed after 30 s idle.
+- Implemented with the standard library only (RFC 6455: handshake, masking, fragments,
+  ping/pong, close codes). The `/api/...` HTTP endpoints are unchanged.
+
 ## 0.15.0 (2026-12-08)
 - **Connections are enriched, so it is clear where the traffic goes.**
   - **Service and category** for each connection (YouTube · Video, WhatsApp · Messaging,
