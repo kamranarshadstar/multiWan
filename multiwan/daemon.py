@@ -30,6 +30,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
+from .conntrace import DEFAULT_SETTINGS as TRACE_DEFAULTS, ConnTracer, TraceStore, trace_db_path
 from .guard import Guard
 from .bootstrap import (Bootstrap, allow_wan_forward, open_lan_tcp_port, persist_firewalld_zone,
                         persist_networkd_unmanaged, persist_nm_unmanaged, release_ifupdown)
@@ -170,6 +171,7 @@ class Router:
         self._nm_names: set = set()
         self._host_dns: Dict[str, tuple] = {}
         self.guard = None  # multiwan.guard.Guard, set by main()
+        self.tracer: Optional[ConnTracer] = None  # connection log recorder, set by main()
         self._guard_snap = ""
         self._boss_retry = 0.0
         self.bootstrap: Optional[Bootstrap] = None
@@ -839,6 +841,13 @@ class Router:
             self.lan.retry_full_dns()
         self.publish_guard()
 
+    def sync_tracer(self) -> None:
+        """Tell the connection log which mark is which adapter; DNS answer logging for names."""
+        st = trace_settings(self.db)
+        self.lan.set_query_log(bool(self.tracer is not None and st["enabled"] and st["dns_names"]))
+        if self.tracer is not None:
+            self.tracer.marks = {a.mark: a.iface for a in self.adapters.values()}
+
     def publish_guard(self) -> None:
         if self.guard is None:
             return
@@ -1092,10 +1101,13 @@ class Router:
             self.sync_dhcp()
             self.lan.ensure_dnsmasq()
             self.run_guard()
+            self.sync_tracer()
             self.supervise_web_ui(now)
             self.build_checks(now, bootstrap)
 
     def shutdown(self, teardown: bool = True) -> None:
+        if self.tracer is not None:
+            self.tracer.stop()
         with self.lock:
             if self.web_proc and self.web_proc.poll() is None:
                 self.web_proc.terminate()
@@ -1202,6 +1214,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not runner.dry_run:
             release_ifupdown(names, blog)
     router.nm_persist = release_interfaces
+    if not runner.dry_run and runner.which("conntrack"):
+        router.tracer = ConnTracer(
+            TraceStore(trace_db_path(cfg.db_path)), lambda: trace_settings(db), cfg.lan_cidr, cfg.lan_ip,
+            DbLogger(db, "conntrace"), lan_iface=cfg.lan_iface, dns_log_path=lan.err_path,
+            leases_path=lambda: (db.get_state("dhcp", {}) or {}).get("lease_file") or lan.leases_path)
+        router.tracer.start()
     router.guard = Guard(runner, DbLogger(db, "guard"), os.path.join(cfg.state_dir, "guard.json"),
                          lambda: guard_settings(db))
 
@@ -1215,6 +1233,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     router.shutdown(teardown=not args.no_teardown)
     _lock_handle.close()
     return EXIT_RESTART if router.restart_requested else 0
+
+
+def trace_settings(db: Database) -> Dict:
+    return {**TRACE_DEFAULTS, **(db.get_state("conntrace_settings", {}) or {})}
 
 
 def guard_settings(db: Database) -> Dict:

@@ -147,7 +147,7 @@ def effective_ranges(cfg: Config, dhcp: Optional[dict]) -> List[tuple]:
 
 def build_dnsmasq_conf(cfg: Config, servers_file: str, leases_file: str,
                        dhcp_only: bool = False, client_dns: Optional[List[str]] = None,
-                       dhcp: Optional[dict] = None) -> str:
+                       dhcp: Optional[dict] = None, log_queries: bool = False) -> str:
     """dnsmasq scoped to the LAN port. ``dhcp_only`` disables its DNS server (port=0) when
     another program already owns port 53; clients are then given the upstream DNS directly.
     ``dhcp`` holds the user's DHCP settings from the Web UI (range, lease time, DNS, fixed IPs)."""
@@ -177,6 +177,7 @@ def build_dnsmasq_conf(cfg: Config, servers_file: str, leases_file: str,
             "stop-dns-rebind",
             "rebind-localhost-ok",
             "cache-size=1000",
+            *(["log-queries"] if log_queries else []),  # DNS answers -> names in the connection log
             f"dhcp-option=option:dns-server,{','.join(custom_dns or [cfg.lan_ip])}",
         ]
     lines += [
@@ -272,6 +273,7 @@ class LanManager:
         self.dns_on_lan_ip = False
         self.external_dhcp: dict = {}
         self.dhcp: Optional[dict] = None
+        self.log_queries = False
         self.takeover_path = os.path.join(cfg.state_dir, "lan_takeover.json")
 
     def configure_interface(self) -> bool:
@@ -413,7 +415,7 @@ class LanManager:
             write_file(self.servers_path, build_servers_file(self.current_dns or self.cfg.fallback_dns))
         client_dns = [self.cfg.lan_ip] if self.dns_on_lan_ip else self.current_dns
         write_file(self.conf_path, build_dnsmasq_conf(self.cfg, self.servers_path, self.leases_path,
-                                                      self.dhcp_only, client_dns, self.dhcp))
+                                                      self.dhcp_only, client_dns, self.dhcp, self.log_queries))
         if self.r.dry_run:
             return True
         test = self.r.run(["dnsmasq", "--test", "-C", self.conf_path])
@@ -423,7 +425,9 @@ class LanManager:
             self.next_start = time.monotonic() + 60
             return False
         self._kill_orphans()
-        with open(self.err_path, "w") as err:
+        # O_APPEND: the connection log trims this file while dnsmasq keeps writing to it
+        fd = os.open(self.err_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "w") as err:
             self.proc = subprocess.Popen(
                 ["dnsmasq", "-k", "-C", self.conf_path, "--log-facility=-"],
                 stdout=subprocess.DEVNULL, stderr=err,
@@ -560,6 +564,20 @@ class LanManager:
                 self.proc.kill()
         self.next_start = 0.0
         self.log.info("DNS port 53 is free again; dnsmasq restarting with DNS")
+
+    def set_query_log(self, on: bool) -> None:
+        """Log DNS answers (for names in the connection log); restarts dnsmasq if it changes."""
+        if on == self.log_queries:
+            return
+        self.log_queries = on
+        if self.running():
+            self._restart_now = True
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+            self.log.info(f"DNS answer logging {'on' if on else 'off'}; dnsmasq restarting")
 
     def apply_dhcp_settings(self, settings: dict) -> None:
         """New DHCP settings from the Web UI: regenerate and restart our dnsmasq if it runs."""

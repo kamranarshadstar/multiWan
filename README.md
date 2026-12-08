@@ -199,6 +199,9 @@ UI's bind guard, CSRF protection and password masking.
 - The OpenSSH server is installed and switched on, so you can log in with
   `ssh <user>@192.168.50.254` from the LAN (not from the Wi-Fi side). Skip it with
   `sudo ./install.sh --no-ssh`.
+- The **Connections** tab shows every connection live (device, destination and website
+  name, WAN adapter, data, speed, duration) with filters and a time range. Everything is
+  recorded in `/var/lib/multiwan/conntrace.db` (7 days by default) and can be exported as CSV.
 - **Boss mode** (on by default): only MultiWAN's own child processes may serve the LAN or
   drive its interfaces. Another LAN router is taken over automatically, anything else
   listening on the LAN address is stopped and NetworkManager is made to let go of

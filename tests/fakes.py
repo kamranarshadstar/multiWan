@@ -158,6 +158,7 @@ class FakeLan:
     def has_ip(self): return True
     def lease_count(self): return 0
     def stop(self): pass
+    def set_query_log(self, on): self.query_log = on
 
 
 class FakeRunner:

@@ -24,6 +24,7 @@ from .sysmon import SystemSampler, health_warnings
 from .updater import settings as update_settings, valid_window
 from .version import build_info
 from .config import valid_iface
+from .conntrace import DEFAULT_SETTINGS as TRACE_DEFAULTS, TraceStore, filters_from_query, trace_db_path
 from .db import Database
 from .dhcp import parse_leases, validate_dhcp
 
@@ -134,6 +135,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "multiwan"
     sys_version = ""
     db: Database  # set on the subclass
+    trace: TraceStore  # connection log (its own SQLite file)
     lan_iface: str = "eth0"
 
     def log_message(self, fmt, *args):  # quieter access log
@@ -173,6 +175,7 @@ class Handler(BaseHTTPRequestHandler):
             super().handle()
         finally:
             self.db.close()
+            self.trace.close()
 
     def do_GET(self):  # noqa: N802
         path = urlparse(self.path)
@@ -207,6 +210,44 @@ class Handler(BaseHTTPRequestHandler):
         elif path.path == "/api/update":
             self._json(200, {"status": self.db.get_state("update", {}) or {},
                              "settings": update_settings(self.db), "build": BUILD})
+        elif path.path in ("/api/connections", "/api/connections.csv"):
+            q = parse_qs(path.query)
+            try:
+                f = filters_from_query(q)
+                limit = int(q.get("limit", ["200"])[0] or 200)
+            except ValueError:
+                return self._json(400, {"error": "invalid filter"})
+            if not os.path.exists(self.trace.path):
+                return self._json(200, {"rows": [], "total": 0, "more": False, "now": time.time()})
+            if path.path.endswith(".csv"):
+                body = self.trace.csv(f).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition",
+                                 f'attachment; filename="connections-{time.strftime("%Y%m%d-%H%M%S")}.csv"')
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            res = self.trace.search(f, limit)
+            res["now"] = time.time()
+            self._json(200, res)
+        elif path.path == "/api/connections/summary":
+            q = parse_qs(path.query)
+            try:
+                since = float(q.get("since", [str(time.time() - 86400)])[0])
+            except ValueError:
+                return self._json(400, {"error": "invalid since"})
+            summary = self.trace.summary(since) if os.path.exists(self.trace.path) else \
+                {"open": 0, "recorded": 0, "oldest": None, "db_bytes": 0, "devices": [], "wans": []}
+            summary["settings"] = {**TRACE_DEFAULTS, **(self.db.get_state("conntrace_settings", {}) or {})}
+            self._json(200, summary)
+        elif path.path.startswith("/api/connections/"):
+            rid = path.path.rsplit("/", 1)[1]
+            row = self.trace.get(int(rid)) if rid.isdigit() and os.path.exists(self.trace.path) else None
+            self._json(200, row) if row else self._json(404, {"error": "not found"})
         elif path.path == "/healthz":
             self._json(200, {"ok": True})
         else:
@@ -282,6 +323,25 @@ class Handler(BaseHTTPRequestHandler):
                                           f"package removal {'on' if rm else 'off'}, boss mode {'on' if boss else 'off'} "
                                           f"(from {self.client_address[0]})")
             return self._json(200, {"ok": True})
+        if path == "/api/conntrace/settings":
+            on, names, days = data.get("enabled"), data.get("dns_names"), data.get("retention_days")
+            if not isinstance(on, bool) or not isinstance(names, bool) or not isinstance(days, int) \
+                    or isinstance(days, bool) or not 1 <= days <= 365:
+                return self._json(400, {"error": "enabled/dns_names true or false; retention_days 1-365"})
+            self.db.set_state("conntrace_settings", {**(self.db.get_state("conntrace_settings", {}) or {}),
+                                                     "enabled": on, "dns_names": names, "retention_days": days})
+            self.db.log("info", "web_ui", f"connection log {'on' if on else 'off'}, keep {days} days, "
+                                          f"names {'on' if names else 'off'} (from {self.client_address[0]})")
+            return self._json(200, {"ok": True})
+        if path == "/api/conntrace/clear":
+            if os.path.exists(self.trace.path):
+                with self.trace.conn() as c:
+                    n = c.execute("DELETE FROM conns WHERE ended_at IS NOT NULL").rowcount
+            else:
+                n = 0
+            self.db.log("warning", "web_ui", f"connection log cleared: {n} finished connections deleted "
+                                             f"(from {self.client_address[0]})")
+            return self._json(200, {"ok": True, "deleted": n})
         if path == "/api/actions":
             action, target = str(data.get("action", "")), str(data.get("target", ""))
             if target and target != "all" and not valid_iface(target):
@@ -296,7 +356,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def make_server(db: Database, bind: str, port: int, lan_iface: str = "eth0") -> ThreadingHTTPServer:
-    handler = type("BoundHandler", (Handler,), {"db": db, "lan_iface": lan_iface})
+    handler = type("BoundHandler", (Handler,), {"db": db, "lan_iface": lan_iface,
+                                                "trace": TraceStore(trace_db_path(db.path))})
     srv = ThreadingHTTPServer((bind, port), handler)
     srv.daemon_threads = True
     return srv

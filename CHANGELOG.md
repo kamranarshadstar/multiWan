@@ -4,6 +4,40 @@ The running version is shown in the Web UI header and under Settings → About t
 installation. The version number is in `multiwan/__init__.py` and `pyproject.toml`
 (kept equal by a test); `install.sh` also records the exact git commit it installed.
 
+## 0.14.0 (2026-12-08)
+- **Connections tab: live connection tracing, every connection recorded in the database.**
+  - **Recording** (`multiwan/conntrace.py`, a background thread in the daemon):
+    - Kernel connection events (`conntrack -E`) give the exact start and end of every
+      connection, even very short ones.
+    - A full table read every 5 s adds byte counters and live speed, and repairs missed
+      events.
+    - Each connection is stored with:
+      - **device:** IP, DHCP name and MAC;
+      - **destination:** IP, port and service, and the website name it was looked up
+        under (from dnsmasq's own DNS answers);
+      - **protocol and TCP state;**
+      - **WAN:** the Wi-Fi adapter it was balanced to, and the public IP (NAT) it used;
+      - **timing and traffic:** start, end, why it ended, and bytes and packets each way.
+    - Finished TCP connections end when they closed, not up to 2 minutes later when the
+      kernel forgets them.
+  - **Storage:** its own SQLite file (`/var/lib/multiwan/conntrace.db`, WAL, readable by
+    root only), so heavy traffic never slows the main database. Kept 7 days by default
+    (1-365), at most 2 million connections.
+  - **Tab:**
+    - **Live mode** refreshes every 2 s.
+    - **Time ranges:** 15 min to 7 days, everything, or a custom from/to.
+    - **Filters:** search (IP, name, MAC, port), device, WAN adapter, protocol,
+      direction (device → internet / → router / router's own / inbound), open/closed and
+      port.
+    - **Details:** click a row for all its details.
+    - **More:** "Load older" pages back, and Export CSV downloads the current filter.
+    - **Recording settings:** on/off, website names, how long to keep, and delete
+      history.
+  - API: `GET /api/connections`, `/api/connections/<id>`, `/api/connections/summary`,
+    `/api/connections.csv`; `POST /api/conntrace/settings`, `/api/conntrace/clear`.
+- dnsmasq logs its DNS answers (`log-queries`) while website names are switched on; its log
+  file is trimmed automatically.
+
 ## 0.13.1 (2026-12-07)
 - Each adapter card now has an **on/off switch** (top right, next to its state) instead
   of the Turn off / Turn on buttons. Switching off still asks for confirmation. The
