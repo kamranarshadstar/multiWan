@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
 from .conntrace import DEFAULT_SETTINGS as TRACE_DEFAULTS, ConnTracer, TraceStore, trace_db_path
+from .enrich import Enricher
 from .guard import Guard
 from .bootstrap import (Bootstrap, allow_wan_forward, open_lan_tcp_port, persist_firewalld_zone,
                         persist_networkd_unmanaged, persist_nm_unmanaged, release_ifupdown)
@@ -1108,6 +1109,8 @@ class Router:
     def shutdown(self, teardown: bool = True) -> None:
         if self.tracer is not None:
             self.tracer.stop()
+            if self.tracer.enricher is not None:
+                self.tracer.enricher.stop()
         with self.lock:
             if self.web_proc and self.web_proc.poll() is None:
                 self.web_proc.terminate()
@@ -1215,10 +1218,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             release_ifupdown(names, blog)
     router.nm_persist = release_interfaces
     if not runner.dry_run and runner.which("conntrack"):
+        enricher = Enricher(TraceStore(trace_db_path(cfg.db_path)), lambda: trace_settings(db),
+                            DbLogger(db, "conntrace"))
         router.tracer = ConnTracer(
             TraceStore(trace_db_path(cfg.db_path)), lambda: trace_settings(db), cfg.lan_cidr, cfg.lan_ip,
             DbLogger(db, "conntrace"), lan_iface=cfg.lan_iface, dns_log_path=lan.err_path,
-            leases_path=lambda: (db.get_state("dhcp", {}) or {}).get("lease_file") or lan.leases_path)
+            leases_path=lambda: (db.get_state("dhcp", {}) or {}).get("lease_file") or lan.leases_path,
+            enricher=enricher)
+        enricher.start()
         router.tracer.start()
     router.guard = Guard(runner, DbLogger(db, "guard"), os.path.join(cfg.state_dir, "guard.json"),
                          lambda: guard_settings(db))

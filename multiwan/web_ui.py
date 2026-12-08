@@ -12,6 +12,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
@@ -234,6 +235,13 @@ class Handler(BaseHTTPRequestHandler):
             res = self.trace.search(f, limit)
             res["now"] = time.time()
             self._json(200, res)
+        elif path.path == "/api/connections/top":
+            try:
+                f = filters_from_query(parse_qs(path.query))
+            except ValueError:
+                return self._json(400, {"error": "invalid filter"})
+            self._json(200, self.trace.top(f) if os.path.exists(self.trace.path)
+                       else {"destinations": [], "devices": []})
         elif path.path == "/api/connections/summary":
             q = parse_qs(path.query)
             try:
@@ -325,13 +333,24 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True})
         if path == "/api/conntrace/settings":
             on, names, days = data.get("enabled"), data.get("dns_names"), data.get("retention_days")
-            if not isinstance(on, bool) or not isinstance(names, bool) or not isinstance(days, int) \
-                    or isinstance(days, bool) or not 1 <= days <= 365:
-                return self._json(400, {"error": "enabled/dns_names true or false; retention_days 1-365"})
+            lookups = data.get("ip_lookups", True)
+            if not isinstance(on, bool) or not isinstance(names, bool) or not isinstance(lookups, bool) \
+                    or not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= 365:
+                return self._json(400, {"error": "enabled/dns_names/ip_lookups true or false; retention_days 1-365"})
             self.db.set_state("conntrace_settings", {**(self.db.get_state("conntrace_settings", {}) or {}),
-                                                     "enabled": on, "dns_names": names, "retention_days": days})
+                                                     "enabled": on, "dns_names": names, "ip_lookups": lookups,
+                                                     "retention_days": days})
             self.db.log("info", "web_ui", f"connection log {'on' if on else 'off'}, keep {days} days, "
-                                          f"names {'on' if names else 'off'} (from {self.client_address[0]})")
+                                          f"names {'on' if names else 'off'}, owner lookups "
+                                          f"{'on' if lookups else 'off'} (from {self.client_address[0]})")
+            return self._json(200, {"ok": True})
+        if path == "/api/conntrace/device":
+            key, name = data.get("key"), data.get("name", "")
+            if not isinstance(key, str) or not re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}|ip:[0-9.]{7,15}", key) \
+                    or not isinstance(name, str) or len(name) > 64 or any(ord(ch) < 32 for ch in name):
+                return self._json(400, {"error": "key must be a MAC or ip:<address>; name up to 64 characters"})
+            self.trace.set_alias(key, name.strip())
+            self.db.log("info", "web_ui", f"device {key} named '{name.strip()}' (from {self.client_address[0]})")
             return self._json(200, {"ok": True})
         if path == "/api/conntrace/clear":
             if os.path.exists(self.trace.path):

@@ -4,6 +4,27 @@ The running version is shown in the Web UI header and under Settings → About t
 installation. The version number is in `multiwan/__init__.py` and `pyproject.toml`
 (kept equal by a test); `install.sh` also records the exact git commit it installed.
 
+## 0.15.0 (2026-12-08)
+- **Connections are enriched, so it is clear where the traffic goes.**
+  - **Service and category** for each connection (YouTube · Video, WhatsApp · Messaging,
+    Netflix, Instagram, Windows Update, Steam, Apple, ad/tracking hosts and more), from
+    the website name, else from the owner of the address, else from the port.
+  - **Owner of every public address:** organisation, AS number, country (with flag) and
+    reverse-DNS name. Looked up in the background through DNS (Team Cymru IP-to-ASN), once
+    per address, cached a week in `conntrace.db`. Works even when a device hides its DNS
+    lookups. Can be switched off under Recording ("Look up who owns each address").
+  - **Website names fixed for CDNs:** a name is now the one the device asked for
+    (`www.youtube.com`), not the provider's internal alias it resolved to.
+  - **Devices:** maker from the MAC address (IEEE list; the installer adds `ieee-data` /
+    `hwdata`), "private MAC" for randomised phone addresses, names remembered across
+    DHCP leases, and **Name this device** in the connection details.
+  - **"Where the traffic goes"** panel: top services/destinations and top devices by data
+    for the current filters; click one to filter the log.
+  - Search finds services ("youtube" also matches googlevideo.com), owners, AS numbers
+    (`AS15169`), reverse-DNS names, device names and makers. The CSV export has the new
+    columns.
+  - New API: `GET /api/connections/top`, `POST /api/conntrace/device`.
+
 ## 0.14.0 (2026-12-08)
 - **Connections tab: live connection tracing, every connection recorded in the database.**
   - **Recording** (`multiwan/conntrace.py`, a background thread in the daemon):

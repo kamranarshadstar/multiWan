@@ -35,7 +35,8 @@ POLL_SEC = 5.0
 NAMES_SEC = 30.0
 PRUNE_SEC = 600.0
 DNS_LOG_MAX = 8 * 1024 * 1024
-DEFAULT_SETTINGS = {"enabled": True, "retention_days": 7, "max_rows": 2_000_000, "dns_names": True}
+DEFAULT_SETTINGS = {"enabled": True, "retention_days": 7, "max_rows": 2_000_000, "dns_names": True,
+                    "ip_lookups": True}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conns (
@@ -71,7 +72,32 @@ CREATE INDEX IF NOT EXISTS conns_open ON conns(ended_at);
 CREATE INDEX IF NOT EXISTS conns_src ON conns(src, started_at);
 CREATE INDEX IF NOT EXISTS conns_dst ON conns(dst);
 CREATE INDEX IF NOT EXISTS conns_wan ON conns(wan, started_at);
+-- who owns each public destination address (cached lookups, see enrich.py)
+CREATE TABLE IF NOT EXISTS ipinfo (
+    ip TEXT PRIMARY KEY,
+    ptr TEXT NOT NULL DEFAULT '',
+    asn INTEGER,
+    org TEXT NOT NULL DEFAULT '',
+    cc TEXT NOT NULL DEFAULT '',
+    prefix TEXT NOT NULL DEFAULT '',
+    ok INTEGER NOT NULL DEFAULT 1,
+    updated_at REAL NOT NULL
+);
+-- LAN devices by MAC ('ip:<address>' when no MAC is known): DHCP name, maker, your name for it
+CREATE TABLE IF NOT EXISTS devices (
+    key TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    alias TEXT NOT NULL DEFAULT '',
+    vendor TEXT NOT NULL DEFAULT '',
+    last_ip TEXT NOT NULL DEFAULT '',
+    seen_at REAL
+);
 """
+# Columns added to search results by joining the lookup tables
+JOINED = ("SELECT c.*, i.ptr AS dst_ptr, i.asn AS dst_asn, i.org AS dst_org, i.cc AS dst_cc, "
+          "d.alias AS src_alias, d.name AS dev_name, d.vendor AS src_vendor FROM conns c "
+          "LEFT JOIN ipinfo i ON i.ip = c.dst "
+          "LEFT JOIN devices d ON d.key = (CASE WHEN c.src_mac != '' THEN c.src_mac ELSE 'ip:' || c.src END)")
 
 COLUMNS = ("id", "ct_id", "started_at", "ended_at", "last_seen", "kind", "proto", "src", "sport", "dst",
            "dport", "src_name", "src_mac", "dst_name", "nat_ip", "wan", "mark", "state", "flags",
@@ -178,9 +204,26 @@ def parse_leases(text: str) -> Dict[str, Tuple[str, str]]:
 _DNS_RE = re.compile(r"\b(?:reply|cached|config|/etc/hosts)\s+(\S+)\s+is\s+(\d{1,3}(?:\.\d{1,3}){3})\b")
 
 
+_ANSWER_RE = re.compile(r"\b(reply|cached|config|/etc/hosts)\s+(\S+)\s+is\s+(\S+)")
+
+
 def parse_dns_log(text: str) -> List[Tuple[str, str]]:
-    """dnsmasq log-queries lines -> [(ip, name)]."""
-    return [(ip, name.rstrip(".")) for name, ip in _DNS_RE.findall(text)]
+    """dnsmasq log-queries lines -> [(ip, name)]. The name is the one the device asked for:
+    'reply www.youtube.com is <CNAME>' then 'reply youtube-ui.l.google.com is 142.250.1.1'
+    gives 142.250.1.1 -> www.youtube.com, not Google's internal alias."""
+    out = []
+    head = ""
+    for line in text.splitlines():
+        m = _ANSWER_RE.search(line)
+        if not m:
+            head = ""  # a new query, forward or anything else ends a CNAME chain
+            continue
+        name, val = m.group(2).rstrip("."), m.group(3)
+        if val == "<CNAME>":
+            head = head or name
+        elif re.match(r"^\d{1,3}(\.\d{1,3}){3}$", val):
+            out.append((val, head or name))
+    return out
 
 
 # ------------------------------------------------------------------ storage
@@ -190,6 +233,7 @@ class TraceStore:
     def __init__(self, path: str):
         self.path = path
         self._local = threading.local()
+        self._schema_ok = False
 
     def conn(self) -> sqlite3.Connection:
         c = getattr(self._local, "conn", None)
@@ -201,6 +245,12 @@ class TraceStore:
             c.execute("PRAGMA synchronous=NORMAL")
             c.execute("PRAGMA busy_timeout=30000")
             self._local.conn = c
+            if not self._schema_ok:  # the Web UI may open a file an older version made
+                try:
+                    c.executescript(SCHEMA)
+                    self._schema_ok = True
+                except sqlite3.Error:
+                    pass
         return c
 
     def close(self) -> None:
@@ -260,81 +310,181 @@ class TraceStore:
         return gone
 
     # --- reads (Web UI)
+    # --- lookup tables
+    def ipinfo(self, ip: str) -> Optional[Dict[str, Any]]:
+        r = self.conn().execute("SELECT * FROM ipinfo WHERE ip=?", (ip,)).fetchone()
+        return dict(r) if r else None
+
+    def put_ipinfo(self, ip: str, info: Dict[str, Any]) -> None:
+        with self.conn() as c:
+            c.execute("INSERT INTO ipinfo (ip, ptr, asn, org, cc, prefix, ok, updated_at) VALUES (?,?,?,?,?,?,?,?) "
+                      "ON CONFLICT(ip) DO UPDATE SET ptr=excluded.ptr, asn=excluded.asn, org=excluded.org, "
+                      "cc=excluded.cc, prefix=excluded.prefix, ok=excluded.ok, updated_at=excluded.updated_at",
+                      (ip, info.get("ptr", ""), info.get("asn"), info.get("org", ""), info.get("cc", ""),
+                       info.get("prefix", ""), int(info.get("ok", 1)), float(info["updated_at"])))
+
+    def upsert_devices(self, devs: List[Tuple[str, str, str, str]], now: float) -> None:
+        """[(key, dhcp_name, vendor, ip)]; keeps a name once learned and never touches the alias."""
+        if not devs:
+            return
+        with self.conn() as c:
+            c.executemany("INSERT INTO devices (key, name, vendor, last_ip, seen_at) VALUES (?,?,?,?,?) "
+                          "ON CONFLICT(key) DO UPDATE SET name=CASE WHEN excluded.name != '' THEN excluded.name "
+                          "ELSE devices.name END, vendor=excluded.vendor, last_ip=excluded.last_ip, "
+                          "seen_at=excluded.seen_at", [(k, n, v, ip, now) for k, n, v, ip in devs])
+
+    def set_alias(self, key: str, alias: str) -> None:
+        with self.conn() as c:
+            c.execute("INSERT INTO devices (key, alias, seen_at) VALUES (?,?,?) "
+                      "ON CONFLICT(key) DO UPDATE SET alias=excluded.alias", (key, alias, time.time()))
+
+    # --- reads (Web UI)
     @staticmethod
     def _where(f: Dict[str, Any]) -> Tuple[str, list]:
         w, p = [], []
         if f.get("from") is not None:
-            w.append("(ended_at IS NULL OR ended_at >= ?)")
+            w.append("(c.ended_at IS NULL OR c.ended_at >= ?)")
             p.append(float(f["from"]))
         if f.get("to") is not None:
-            w.append("started_at <= ?")
+            w.append("c.started_at <= ?")
             p.append(float(f["to"]))
         for col in ("src", "wan", "proto", "kind", "dst"):
             if f.get(col):
-                w.append(f"{col} = ?")
+                w.append(f"c.{col} = ?")
                 p.append(f[col])
         if f.get("port") not in (None, ""):
-            w.append("dport = ?")
+            w.append("c.dport = ?")
             p.append(int(f["port"]))
         if f.get("state") == "open":
-            w.append("ended_at IS NULL")
+            w.append("c.ended_at IS NULL")
         elif f.get("state") == "closed":
-            w.append("ended_at IS NOT NULL")
+            w.append("c.ended_at IS NOT NULL")
         if f.get("q"):
-            like = "%" + str(f["q"]).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-            w.append("(src LIKE ? ESCAPE '\\' OR dst LIKE ? ESCAPE '\\' OR src_name LIKE ? ESCAPE '\\' OR "
-                     "dst_name LIKE ? ESCAPE '\\' OR src_mac LIKE ? ESCAPE '\\' OR nat_ip LIKE ? ESCAPE '\\' OR "
-                     "CAST(dport AS TEXT) = ? OR CAST(sport AS TEXT) = ?)")
-            p += [like] * 6 + [str(f["q"]).strip()] * 2
+            from .enrich import services_matching
+            q = str(f["q"]).strip()
+            esc = lambda v: v.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")  # noqa: E731
+            like = "%" + esc(q) + "%"
+            cols = ("c.src", "c.dst", "c.src_name", "c.dst_name", "c.src_mac", "c.nat_ip", "i.org", "i.ptr",
+                    "d.alias", "d.name", "d.vendor")
+            ors = [f"{col} LIKE ? ESCAPE '\\'" for col in cols] + ["CAST(c.dport AS TEXT) = ?",
+                                                                   "CAST(i.asn AS TEXT) = ?"]
+            p += [like] * len(cols) + [q.lstrip("ASas") if q[:2].upper() == "AS" else q] * 2
+            for suffix in services_matching(q):  # "youtube" finds googlevideo.com too
+                ors += ["c.dst_name = ?", "c.dst_name LIKE ? ESCAPE '\\'"]
+                p += [suffix, "%." + esc(suffix)]
+            w.append("(" + " OR ".join(ors) + ")")
         if f.get("before_id"):
-            w.append("id < ?")
+            w.append("c.id < ?")
             p.append(int(f["before_id"]))
         return (" WHERE " + " AND ".join(w)) if w else "", p
 
-    def search(self, f: Dict[str, Any], limit: int = 200) -> Dict[str, Any]:
+    def enrich(self, r: Dict[str, Any], lan_net=None, lan_ip: str = "") -> Dict[str, Any]:
+        """Add plain-language fields: service, destination owner, device label."""
+        from .enrich import flag, mac_vendor, service_for, special_address
+        svc, cat, how = service_for(r.get("dst_name") or "", r.get("dst_org") or "", r.get("dport"),
+                                    r.get("dst_ptr") or "")
+        special = special_address(r["dst"], lan_net, lan_ip)
+        if r.get("kind") == "to-router" and not svc:
+            svc, cat, how = "the router itself", "Router", "address"
+        r.update(service=svc, category=cat, service_from=how, dst_special=special, dst_flag=flag(r.get("dst_cc") or ""))
+        vendor = r.get("src_vendor") or (mac_vendor(r["src_mac"]) if r.get("src_mac") else "")
+        r["src_vendor"] = vendor
+        r["src_label"] = ("this router" if r.get("kind") == "router" else
+                          r.get("src_alias") or r.get("src_name") or r.get("dev_name") or
+                          (vendor + " device" if vendor and not vendor.startswith("private") else "") or r["src"])
+        r["dst_label"] = (r.get("dst_name") or r.get("dst_ptr") or special or r.get("dst_org") or r["dst"])
+        return r
+
+    def search(self, f: Dict[str, Any], limit: int = 200, lan_net=None, lan_ip: str = "") -> Dict[str, Any]:
         where, p = self._where(f)
         limit = max(1, min(int(limit), 1000))
-        rows = [dict(r) for r in self.conn().execute(
-            f"SELECT * FROM conns{where} ORDER BY id DESC LIMIT ?", p + [limit])]
+        rows = [self.enrich(dict(r), lan_net, lan_ip) for r in self.conn().execute(
+            f"{JOINED}{where} ORDER BY c.id DESC LIMIT ?", p + [limit])]
         count_f = {k: v for k, v in f.items() if k != "before_id"}
         cw, cp = self._where(count_f)
-        total = self.conn().execute(f"SELECT COUNT(*) FROM (SELECT 1 FROM conns{cw} LIMIT 100001)", cp).fetchone()[0]
-        return {"rows": rows, "total": total, "total_capped": total > 100000,
-                "more": len(rows) == limit}
+        total = self.conn().execute(
+            f"SELECT COUNT(*) FROM (SELECT 1 FROM ({JOINED}{cw} LIMIT 100001))", cp).fetchone()[0]
+        return {"rows": rows, "total": total, "total_capped": total > 100000, "more": len(rows) == limit}
 
-    def get(self, rid: int) -> Optional[Dict[str, Any]]:
-        r = self.conn().execute("SELECT * FROM conns WHERE id=?", (int(rid),)).fetchone()
-        return dict(r) if r else None
+    def get(self, rid: int, lan_net=None, lan_ip: str = "") -> Optional[Dict[str, Any]]:
+        r = self.conn().execute(f"{JOINED} WHERE c.id=?", (int(rid),)).fetchone()
+        return self.enrich(dict(r), lan_net, lan_ip) if r else None
+
+    def top(self, f: Dict[str, Any], lan_net=None, lan_ip: str = "", n: int = 10) -> Dict[str, Any]:
+        """Where the data goes (by service, else owner) and which devices use it, for the filters."""
+        f = {k: v for k, v in f.items() if k != "before_id"}
+        where, p = self._where(f)
+        dests: Dict[str, Dict[str, Any]] = {}
+        for r in self.conn().execute(
+                f"SELECT c.dst, c.dport, c.kind, MAX(c.dst_name) AS dst_name, MAX(i.org) AS dst_org, MAX(i.ptr) AS dst_ptr, "
+                f"MAX(i.cc) AS dst_cc, SUM(c.bytes_in) AS bin, SUM(c.bytes_out) AS bout, COUNT(*) AS n "
+                f"FROM conns c LEFT JOIN ipinfo i ON i.ip = c.dst LEFT JOIN devices d ON d.key = "
+                f"(CASE WHEN c.src_mac != '' THEN c.src_mac ELSE 'ip:' || c.src END){where} "
+                f"GROUP BY c.dst, c.dport ORDER BY SUM(c.bytes_in + c.bytes_out) DESC LIMIT 3000", p):
+            e = self.enrich(dict(r) | {"src": "", "src_mac": ""}, lan_net, lan_ip)
+            label = e["service"] or e["dst_org"] or e["dst_name"] or e["dst_special"] or e["dst"]
+            d = dests.setdefault(label, {"label": label, "category": e["category"], "bytes_in": 0, "bytes_out": 0,
+                                         "conns": 0, "cc": set(), "org": e["dst_org"] or ""})
+            d["bytes_in"] += r["bin"] or 0
+            d["bytes_out"] += r["bout"] or 0
+            d["conns"] += r["n"]
+            if e["dst_cc"]:
+                d["cc"].add(e["dst_cc"])
+        top_dst = sorted(dests.values(), key=lambda d: -(d["bytes_in"] + d["bytes_out"]))[:n]
+        for d in top_dst:
+            d["cc"] = sorted(d["cc"])[:4]
+        devs = []
+        for r in self.conn().execute(
+                f"SELECT c.src, c.kind, MAX(c.src_mac) AS src_mac, MAX(c.src_name) AS src_name, MAX(d.alias) AS src_alias, "
+                f"MAX(d.name) AS dev_name, MAX(d.vendor) AS src_vendor, SUM(c.bytes_in) AS bin, SUM(c.bytes_out) AS bout, "
+                f"COUNT(*) AS n FROM conns c LEFT JOIN ipinfo i ON i.ip = c.dst LEFT JOIN devices d ON d.key = "
+                f"(CASE WHEN c.src_mac != '' THEN c.src_mac ELSE 'ip:' || c.src END){where} "
+                f"GROUP BY c.src ORDER BY SUM(c.bytes_in + c.bytes_out) DESC LIMIT ?", p + [n]):
+            e = self.enrich(dict(r) | {"dst": "", "dport": None}, lan_net, lan_ip)
+            devs.append({"src": r["src"], "label": e["src_label"], "vendor": e["src_vendor"],
+                         "bytes_in": r["bin"] or 0, "bytes_out": r["bout"] or 0, "conns": r["n"]})
+        return {"destinations": top_dst, "devices": devs}
 
     def summary(self, since: float) -> Dict[str, Any]:
         c = self.conn()
         one = lambda sql, p=(): c.execute(sql, p).fetchone()[0]  # noqa: E731
-        devices = [dict(r) for r in c.execute(
-            "SELECT src, MAX(src_name) AS name, COUNT(*) AS n FROM conns WHERE started_at >= ? "
-            "AND kind IN ('internet','to-router') GROUP BY src ORDER BY n DESC LIMIT 100", (since,))]
+        devices = []
+        for r in c.execute(
+                "SELECT c.src, MAX(c.src_name) AS src_name, MAX(c.src_mac) AS src_mac, MAX(d.alias) AS src_alias, "
+                "MAX(d.name) AS dev_name, MAX(d.vendor) AS src_vendor, COUNT(*) AS n FROM conns c LEFT JOIN devices d "
+                "ON d.key = (CASE WHEN c.src_mac != '' THEN c.src_mac ELSE 'ip:' || c.src END) "
+                "WHERE c.started_at >= ? AND c.kind IN ('internet','to-router') GROUP BY c.src ORDER BY n DESC LIMIT 100",
+                (since,)):
+            e = self.enrich(dict(r) | {"dst": "", "kind": "internet"})
+            devices.append({"src": r["src"], "name": e["src_label"] if e["src_label"] != r["src"] else "", "n": r["n"]})
         wans = [r[0] for r in c.execute("SELECT DISTINCT wan FROM conns WHERE started_at >= ? AND wan != ''", (since,))]
         try:
-            size = os.path.getsize(self.path) + (os.path.getsize(self.path + "-wal") if os.path.exists(self.path + "-wal") else 0)
+            size = sum(os.path.getsize(self.path + x) for x in ("", "-wal") if os.path.exists(self.path + x))
         except OSError:
             size = 0
         return {"open": one("SELECT COUNT(*) FROM conns WHERE ended_at IS NULL"),
                 "recorded": one("SELECT COUNT(*) FROM conns"),
                 "oldest": one("SELECT MIN(started_at) FROM conns"),
+                "looked_up": one("SELECT COUNT(*) FROM ipinfo WHERE ok=1"),
                 "db_bytes": size, "devices": devices, "wans": sorted(wans)}
 
-    def csv(self, f: Dict[str, Any], limit: int = 100000) -> str:
+    def csv(self, f: Dict[str, Any], limit: int = 100000, lan_net=None, lan_ip: str = "") -> str:
         where, p = self._where(f)
         buf = io.StringIO()
         w = csv.writer(buf)
-        w.writerow(["id", "started", "ended", "duration_s", "kind", "proto", "device_ip", "device_name", "device_mac",
-                    "src_port", "destination_ip", "destination_name", "destination_port", "wan", "public_ip",
-                    "state", "bytes_up", "bytes_down", "packets_up", "packets_down", "end_reason"])
+        w.writerow(["id", "started", "ended", "duration_s", "direction", "proto", "device", "device_ip", "device_mac",
+                    "device_maker", "src_port", "service", "category", "destination", "destination_ip",
+                    "destination_port", "owner", "asn", "country", "reverse_dns", "wan", "public_ip", "state",
+                    "bytes_up", "bytes_down", "packets_up", "packets_down", "end_reason"])
         iso = lambda t: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) if t else ""  # noqa: E731
-        for r in self.conn().execute(f"SELECT * FROM conns{where} ORDER BY id DESC LIMIT ?", p + [int(limit)]):
+        for row in self.conn().execute(f"{JOINED}{where} ORDER BY c.id DESC LIMIT ?", p + [int(limit)]):
+            r = self.enrich(dict(row), lan_net, lan_ip)
             dur = (r["ended_at"] or r["last_seen"] or r["started_at"]) - r["started_at"]
             w.writerow([r["id"], iso(r["started_at"]), iso(r["ended_at"]), round(dur, 1), r["kind"], r["proto"],
-                        r["src"], r["src_name"], r["src_mac"], r["sport"], r["dst"], r["dst_name"], r["dport"],
-                        r["wan"], r["nat_ip"], r["state"] or ("open" if r["ended_at"] is None else "closed"),
+                        r["src_label"], r["src"], r["src_mac"], r["src_vendor"], r["sport"], r["service"], r["category"],
+                        r["dst_label"], r["dst"], r["dport"], r["dst_org"] or r["dst_special"], r["dst_asn"] or "",
+                        r["dst_cc"] or "", r["dst_ptr"] or "", r["wan"], r["nat_ip"],
+                        r["state"] or ("open" if r["ended_at"] is None else "closed"),
                         r["bytes_out"], r["bytes_in"], r["pkts_out"], r["pkts_in"], r["end_reason"]])
         return buf.getvalue()
 
@@ -347,8 +497,9 @@ class ConnTracer:
     def __init__(self, store: TraceStore, settings: Callable[[], Dict[str, Any]], lan_cidr: str, lan_ip: str,
                  log, leases_path: Callable[[], str] = lambda: "", dns_log_path: str = "",
                  lan_iface: str = "", proc_sys: str = "/proc/sys", popen=subprocess.Popen,
-                 run=subprocess.run, clock: Callable[[], float] = time.time):
+                 run=subprocess.run, clock: Callable[[], float] = time.time, enricher=None):
         self.store = store
+        self.enricher = enricher  # enrich.Enricher: owner / reverse-DNS lookups of destinations
         self.settings = settings
         self.lan_net = ipaddress.ip_network(lan_cidr, strict=False) if lan_cidr else None
         self.lan_ip = lan_ip
@@ -510,6 +661,10 @@ class ConnTracer:
             return None
         name, mac = self.devices.get(rec["src"], ("", "")) if kind in ("internet", "to-router") else ("", "")
         nat = rec.get("reply_dst", "")
+        if self.enricher is not None and kind in ("internet", "router"):
+            self.enricher.want(rec["dst"])
+        elif self.enricher is not None and kind == "inbound":
+            self.enricher.want(rec["src"])
         return {"ct_id": rec["ct_id"], "started_at": started, "last_seen": rec.get("ts") or started,
                 "kind": kind, "proto": rec["proto"], "src": rec["src"], "sport": rec["sport"], "dst": rec["dst"],
                 "dport": rec["dport"], "src_name": name, "src_mac": mac, "dst_name": self.dns.get(rec["dst"], ""),
@@ -638,6 +793,19 @@ class ConnTracer:
             except OSError:
                 pass
         self.devices = devs
+        from .enrich import mac_vendor
+        rows = [(mac or "ip:" + ip, name, mac_vendor(mac) if mac else "", ip) for ip, (name, mac) in devs.items()
+                if self.lan_net is None or self._in_lan(ip)]
+        try:
+            self.store.upsert_devices(rows, self.clock())
+        except sqlite3.Error as exc:
+            self.log.warning(f"connection log: saving device names failed: {exc}")
+
+    def _in_lan(self, ip: str) -> bool:
+        try:
+            return ipaddress.ip_address(ip) in self.lan_net
+        except ValueError:
+            return False
 
     def _read_dns_log(self) -> None:
         if not self.dns_log_path:

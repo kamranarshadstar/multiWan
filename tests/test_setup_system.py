@@ -69,7 +69,7 @@ BASE = ("ip", "ss", "nft", "dnsmasq", "wpa_supplicant", "udhcpc", "conntrack", "
 
 
 def test_missing_programs_are_installed_and_reported(tmp_path, monkeypatch):
-    monkeypatch.setattr(ss, "NEEDS", [n for n in ss.NEEDS if n.key not in ("ca-certificates", "wireless-regdb")])
+    monkeypatch.setattr(ss, "NEEDS", [n for n in ss.NEEDS if n.key not in ("ca-certificates", "wireless-regdb", "oui-list")])
     box = Box(have=("ip", "ss", "nft", "dnsmasq", "apt-get"),
               installable={"conntrack", "iw", "wpasupplicant", "udhcpc", "git", "iputils-ping", "rfkill", "kmod"})
     setup = make(tmp_path, box)

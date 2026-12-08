@@ -202,6 +202,12 @@ UI's bind guard, CSRF protection and password masking.
 - The **Connections** tab shows every connection live (device, destination and website
   name, WAN adapter, data, speed, duration) with filters and a time range. Everything is
   recorded in `/var/lib/multiwan/conntrace.db` (7 days by default) and can be exported as CSV.
+  Each connection says plainly where it goes: the **service** (YouTube, WhatsApp, Netflix,
+  Windows Update...), the **owner** of the address (company, AS number, country, from Team
+  Cymru's IP-to-ASN DNS service, cached for a week), its reverse-DNS name, and the device's
+  **maker** (IEEE MAC list) or your own name for it. A "Where the traffic goes" panel ranks
+  services and devices by data. Untick "Look up who owns each address" to keep those
+  lookups off.
 - **Boss mode** (on by default): only MultiWAN's own child processes may serve the LAN or
   drive its interfaces. Another LAN router is taken over automatically, anything else
   listening on the LAN address is stopped and NetworkManager is made to let go of

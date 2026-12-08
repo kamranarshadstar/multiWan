@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .bootstrap import detect_os, detect_pkg_manager
+from .enrich import OUI_FILES
 from .util import Runner, read_file, write_file
 
 APT_ENV = ["env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a"]
@@ -104,6 +105,8 @@ NEEDS: List[Need] = [
     Need("rfkill", "switching blocked Wi-Fi radios on", _bin("rfkill"),
          _same("util-linux", apt=["rfkill"], apk=["rfkill", "util-linux-misc"]), critical=False),
     Need("kmod", "loading kernel modules", _bin("modprobe"), _same("kmod"), critical=False),
+    Need("oui-list", "device makers in the connection log (IEEE MAC list)", _file(*OUI_FILES),
+         _same("hwdata", apt=["ieee-data"], pacman=["hwdata"], apk=["hwdata-oui", "hwdata"]), critical=False),
 ]
 SSH_NEED = Need("openssh-server", "remote terminal access (SSH) from the LAN", _bin("sshd"),
                 _same("openssh-server", pacman=["openssh"], apk=["openssh"]), critical=False)

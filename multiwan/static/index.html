@@ -125,6 +125,12 @@ details.rep summary::-webkit-details-marker{display:none}
 .ctf select,.ctf input[type=search]{max-width:210px}
 #ct-rows tr{cursor:pointer}#ct-rows tr:hover td{background:var(--soft)}#ct-rows tr.sel td{background:var(--soft)}
 #ct-rows .sub{font-size:11.5px;color:var(--mut)}#ct-rows .nowrap{white-space:nowrap}
+.cat{display:inline-block;font-size:10.5px;padding:0 6px;border-radius:8px;background:var(--soft);color:var(--mut);margin-left:6px;vertical-align:1px}
+.ctop{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:4px 28px}
+.ctop h3{font-size:12.5px;font-weight:600;color:var(--mut);margin:0 0 6px}
+.tbar{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;padding:5px 6px;border-radius:6px;cursor:pointer}
+.tbar:hover{background:var(--soft)}.tbar .bar{grid-column:1/3;height:5px;border-radius:3px;background:var(--soft);overflow:hidden}
+.tbar .bar i{display:block;height:100%;background:var(--acc,#3b82f6);border-radius:3px}.tbar .lbl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .live-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok);margin-right:5px;animation:pulse 1.6s infinite}
 @keyframes pulse{50%{opacity:.3}}
 .toast{position:fixed;right:18px;bottom:18px;max-width:420px;padding:10px 14px;border-radius:8px;background:var(--fg);color:var(--bg);box-shadow:0 6px 24px rgba(0,0,0,.2);opacity:0;transform:translateY(8px);transition:.25s;pointer-events:none;z-index:9}
@@ -306,6 +312,13 @@ details.rep summary::-webkit-details-marker{display:none}
 
   <section id="tab-conns" class="stack" hidden>
     <div class="card">
+      <div class="pad row between"><h2>Where the traffic goes</h2><span class="help" id="ct-tophelp">for the filters below · click to filter</span></div>
+      <div class="pad ctop" style="padding-top:0">
+        <div><h3>Top services and destinations</h3><div id="ct-topdst" class="help">Loading…</div></div>
+        <div><h3>Top devices</h3><div id="ct-topdev" class="help">Loading…</div></div>
+      </div>
+    </div>
+    <div class="card">
       <div class="pad row between"><h2>Connections</h2><div class="row help" id="ct-sum"></div></div>
       <div class="pad row ctf" style="padding-top:0">
         <select id="ct-range" aria-label="Time range">
@@ -313,7 +326,7 @@ details.rep summary::-webkit-details-marker{display:none}
           <option value="3600">Last hour</option><option value="21600">Last 6 hours</option><option value="86400">Last 24 hours</option>
           <option value="604800">Last 7 days</option><option value="all">Everything recorded</option><option value="custom">Custom…</option></select>
         <span id="ct-custom" class="row" hidden><input type="datetime-local" id="ct-from" step="1" aria-label="From"> → <input type="datetime-local" id="ct-to" step="1" aria-label="To"></span>
-        <input type="search" id="ct-q" placeholder="Search IP, name, MAC, port…" aria-label="Search">
+        <input type="search" id="ct-q" placeholder="Search service, website, owner, device, IP, AS…" aria-label="Search" style="min-width:250px">
         <select id="ct-src" aria-label="Device"><option value="">All devices</option></select>
         <select id="ct-wan" aria-label="WAN adapter"><option value="">All WAN adapters</option></select>
         <select id="ct-proto" aria-label="Protocol"><option value="">All protocols</option><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP (ping)</option></select>
@@ -335,18 +348,25 @@ details.rep summary::-webkit-details-marker{display:none}
     <div class="card" id="ct-detail" hidden>
       <div class="pad row between"><h2 id="ct-dtitle">Connection</h2><button id="ct-dclose" type="button">Close</button></div>
       <div class="kv" id="ct-dkv" style="padding-top:0;grid-template-columns:150px minmax(0,1fr)"></div>
+      <div class="pad row" id="ct-alias-row" style="padding-top:0"><span class="mut">Name this device</span>
+        <input type="text" id="ct-alias" maxlength="64" placeholder="e.g. Living room TV" style="width:220px">
+        <button id="ct-alias-save" type="button">Save name</button><span class="help">shown instead of its IP everywhere in the log</span></div>
     </div>
     <div class="card">
       <div class="pad row between"><h2>Recording</h2>
         <div class="row">
           <label class="row mut"><input type="checkbox" id="ct-on"> Record connections</label>
           <label class="row mut"><input type="checkbox" id="ct-names"> Look up website names</label>
+          <label class="row mut"><input type="checkbox" id="ct-lookups"> Look up who owns each address</label>
           <label class="row mut">Keep for <input type="number" id="ct-days" min="1" max="365" style="width:72px"> days</label>
           <button id="ct-save" type="button" class="primary">Save</button>
           <button id="ct-clear" type="button" class="danger">Delete history</button></div></div>
       <div class="pad help" style="padding-top:0">Every connection through the router is recorded: which device, where to, which WAN adapter,
         how long and how much data. Website names come from the router's own DNS answers (devices using their own encrypted DNS show IPs only).
-        Older entries are deleted automatically.</div>
+        Each public address is also looked up once a week: owner (company, AS number), country and reverse-DNS name, so
+        traffic is clear even without a website name. These lookups are DNS queries to Team Cymru's IP-to-ASN service and your DNS
+        server, which see the looked-up addresses (not which device used them); untick "who owns" to stop them. Device makers come
+        from the IEEE MAC list. Older entries are deleted automatically.</div>
       <div class="kv" id="ct-dbinfo" style="padding-top:0"></div>
     </div>
   </section>
@@ -924,7 +944,7 @@ const SERVICES = {20:"FTP",21:"FTP",22:"SSH",25:"SMTP",53:"DNS",67:"DHCP",80:"HT
   465:"SMTPS",587:"SMTP",853:"DNS-over-TLS",993:"IMAPS",995:"POP3S",1194:"OpenVPN",1935:"RTMP",3389:"RDP",3478:"STUN",
   5060:"SIP",5222:"XMPP",5223:"Apple push",5228:"Google push",8080:"HTTP",8443:"HTTPS",19302:"Google STUN",51820:"WireGuard"};
 const KIND_LABEL = {internet:"device → internet", "to-router":"device → router", router:"router's own", inbound:"inbound"};
-const ct = {rows: [], more: false, total: 0, now: 0, sel: null, busy: false, summary: null, nextSummary: 0,
+const ct = {rows: [], more: false, total: 0, now: 0, sel: null, busy: false, summary: null, nextSummary: 0, nextTop: 0, aliasKey: "",
             f: store.get("ctf", {range: "live"})};
 const fmtDur = s => {s = Math.max(0, Math.round(s)); return s < 60 ? s + "s" : s < 3600 ? Math.floor(s/60) + "m " + (s%60) + "s"
   : s < 86400 ? Math.floor(s/3600) + "h " + Math.floor(s%3600/60) + "m" : Math.floor(s/86400) + "d " + Math.floor(s%86400/3600) + "h"};
@@ -946,16 +966,25 @@ function ctState(r){
   if (r.end_reason === "no answer") return '<span class="pill s-warn" title="the destination never answered">no answer</span>';
   return `<span class="pill s-info" title="${esc(r.end_reason || "closed")}">closed</span>`;
 }
+const ctOwner = r => [r.dst_org || r.dst_special, r.dst_asn ? "AS" + r.dst_asn : "", r.dst_cc ? (r.dst_flag || "") + " " + r.dst_cc : ""]
+  .filter(Boolean).join(" · ");
+function ctDst(r){  // "YouTube [Video]" / "rr3---sn.googlevideo.com" / "Google LLC · AS15169 · 🇺🇸 US"
+  const name = r.dst_name || r.dst_ptr || "", owner = ctOwner(r);
+  const head = r.service ? `<b>${esc(r.service)}</b>${r.category ? `<span class="cat">${esc(r.category)}</span>` : ""}`
+    : esc(name || owner || r.dst);
+  const lines = [r.service ? name : "", r.service || name ? owner : ""].filter(Boolean);
+  return `<div>${head}</div>` + lines.map(l => `<div class="sub">${esc(l)}</div>`).join("");
+}
 function ctRow(r){
   const end = r.ended_at ?? ct.now, svc = SERVICES[r.dport], dur = end - r.started_at;
-  const dev = r.kind === "router" ? "this router" : (r.src_name || r.src);
-  const dst = r.dst_name || r.dst;
+  const dev = r.src_label || r.src;
+  const devsub = (r.src_label && r.src_label !== r.src ? r.src : "") + (r.src_vendor && !dev.startsWith(r.src_vendor) ? (r.src_label !== r.src ? " · " : "") + r.src_vendor : "");
   const port = r.proto === "icmp" ? "ping" : (r.dport ?? "") + (svc ? " " + svc : "");
   return `<tr data-id="${r.id}" class="${ct.sel === r.id ? "sel" : ""}">
     <td class="mono">${ctTime(r.started_at)}</td>
     <td class="nowrap">${r.ended_at == null ? '<span class="live-dot"></span>' : ""}${fmtDur(dur)}</td>
-    <td><div>${esc(dev)}</div><div class="sub mono">${esc(r.src)}${r.sport ? ":" + r.sport : ""}</div></td>
-    <td><div>${esc(dst)}</div><div class="sub mono">${esc(r.dst_name ? r.dst : "")}${r.dst_name ? " · " : ""}${esc(port)}</div></td>
+    <td><div>${esc(dev)}</div><div class="sub">${esc(devsub || r.src)}</div></td>
+    <td>${ctDst(r)}<div class="sub mono">${esc(r.dst)} · ${esc(port)}</div></td>
     <td class="mono">${esc((r.proto || "").toUpperCase())}</td>
     <td class="mono">${esc(r.wan || "—")}</td>
     <td class="nowrap"><div>↓ ${fmtBytes(r.bytes_in)}${r.ended_at == null && r.rate_in > 0 ? ` <span class="sub">${fmtRate(r.rate_in)}</span>` : ""}</div><div>↑ ${fmtBytes(r.bytes_out)}${r.ended_at == null && r.rate_out > 0 ? ` <span class="sub">${fmtRate(r.rate_out)}</span>` : ""}</div></td>
@@ -980,6 +1009,21 @@ async function refreshConns(append){
   } catch (err) { setText($("#ct-count"), "Could not load connections: " + err.message) }
   finally { ct.busy = false }
   if (Date.now() > ct.nextSummary) refreshConnSummary();
+  if (Date.now() > ct.nextTop) refreshConnTop();
+}
+async function refreshConnTop(){
+  ct.nextTop = Date.now() + 10000;
+  let t; try { const r = await fetch("/api/connections/top?" + ctParams()); t = await r.json(); if (!r.ok) throw 0 } catch { return }
+  const bars = (list, key, label, sub, click) => { const max = Math.max(1, ...list.map(x => x.bytes_in + x.bytes_out));
+    return list.length ? list.map(x => `<div class="tbar" data-${key}="${esc(click(x))}" title="${esc(sub(x))}">
+      <span class="lbl">${label(x)}</span><span class="mono nowrap">↓ ${fmtBytes(x.bytes_in)} · ↑ ${fmtBytes(x.bytes_out)}</span>
+      <span class="bar"><i style="width:${Math.max(1, 100 * (x.bytes_in + x.bytes_out) / max).toFixed(1)}%"></i></span></div>`).join("")
+      : '<div class="help">Nothing recorded for these filters.</div>' };
+  setHTML($("#ct-topdst"), bars(t.destinations, "q", d => `<b>${esc(d.label)}</b>${d.category ? `<span class="cat">${esc(d.category)}</span>` : ""}` +
+      (d.org && d.org !== d.label ? ` <span class="mut">${esc(d.org)}</span>` : "") + (d.cc.length ? ` <span class="mut">${esc(d.cc.join(" "))}</span>` : ""),
+    d => `${d.conns.toLocaleString()} connections`, d => d.label));
+  setHTML($("#ct-topdev"), bars(t.devices, "src", d => `<b>${esc(d.label)}</b> <span class="mut">${esc(d.label !== d.src ? d.src : "")}${d.vendor && !d.label.startsWith(d.vendor) ? " · " + esc(d.vendor) : ""}</span>`,
+    d => `${d.conns.toLocaleString()} connections`, d => d.src));
 }
 async function refreshConnSummary(){
   ct.nextSummary = Date.now() + 15000;
@@ -995,20 +1039,29 @@ async function refreshConnSummary(){
   const st = s.settings;
   if (document.activeElement !== $("#ct-on")) $("#ct-on").checked = st.enabled;
   if (document.activeElement !== $("#ct-names")) $("#ct-names").checked = st.dns_names;
+  if (document.activeElement !== $("#ct-lookups")) $("#ct-lookups").checked = st.ip_lookups !== false;
   if (document.activeElement !== $("#ct-days")) $("#ct-days").value = st.retention_days;
   setHTML($("#ct-dbinfo"), [["Status", st.enabled ? "recording" : "off"], ["Recorded since", s.oldest ? ts(s.oldest) : "—"],
-    ["Database size", fmtBytes(s.db_bytes)], ["Kept", `${st.retention_days} days (at most ${(+st.max_rows).toLocaleString()} connections)`]]
+    ["Database size", fmtBytes(s.db_bytes)], ["Addresses identified", (s.looked_up || 0).toLocaleString()], ["Kept", `${st.retention_days} days (at most ${(+st.max_rows).toLocaleString()} connections)`]]
     .map(([k, v]) => `<span>${k}</span><span>${esc(v)}</span>`).join(""));
 }
 function renderConnDetail(r){
   $("#ct-detail").hidden = !r; if (!r) return;
   const end = r.ended_at ?? ct.now, svc = SERVICES[r.dport];
-  setText($("#ct-dtitle"), `Connection #${r.id}: ${r.src_name || r.src} → ${r.dst_name || r.dst}`);
+  setText($("#ct-dtitle"), `Connection #${r.id}: ${r.src_label || r.src} → ${r.service || r.dst_label || r.dst}`);
+  const how = {name: "from the website name", owner: "from the address owner", port: "from the port number", address: "router address"}[r.service_from] || "";
   const rows = [
     ["Direction", KIND_LABEL[r.kind] || r.kind],
-    ["Device", `${r.src_name ? r.src_name + " · " : ""}${r.src}${r.sport ? " port " + r.sport : ""}`],
-    ["Device MAC", r.src_mac || "—"],
-    ["Destination", `${r.dst_name ? r.dst_name + " · " : ""}${r.dst}`],
+    ["Device", `${r.src_label && r.src_label !== r.src ? r.src_label + " · " : ""}${r.src}${r.sport ? " port " + r.sport : ""}`],
+    ["Device MAC", r.src_mac ? r.src_mac + (r.src_vendor ? " · " + r.src_vendor : "") : "—"],
+    ["DHCP name", r.src_name || r.dev_name || "—"],
+    ["Service", r.service ? `${r.service}${r.category ? " (" + r.category + ")" : ""}${how ? " · " + how : ""}` : "unknown"],
+    ["Website name", r.dst_name || "— (no DNS lookup seen through the router)"],
+    ["Destination", r.dst],
+    ["Owner", r.dst_org || r.dst_special || (r.dst_asn === undefined ? "—" : "not looked up yet")],
+    ["Network", r.dst_asn ? `AS${r.dst_asn}` : "—"],
+    ["Country", r.dst_cc ? `${r.dst_flag || ""} ${r.dst_cc}` : "—"],
+    ["Reverse DNS", r.dst_ptr || "—"],
     ["Destination port", r.proto === "icmp" ? `ICMP type ${r.dport ?? "?"}` : `${r.dport ?? "—"}${svc ? " (" + svc + ")" : ""}`],
     ["Protocol", (r.proto || "").toUpperCase() + (r.state ? " · " + r.state : "")],
     ["WAN adapter", r.wan || (r.kind === "internet" ? "—" : "not routed through a Wi-Fi WAN")],
@@ -1023,8 +1076,11 @@ function renderConnDetail(r){
     ["Notes", r.flags || "—"],
     ["Kernel id / mark", `${r.ct_id ?? "—"} / ${r.mark}`]];
   setHTML($("#ct-dkv"), rows.map(([k, v]) => `<span class="mut">${k}</span><span class="mono">${esc(v)}</span>`).join(""));
+  const key = r.src_mac || "ip:" + r.src, canName = r.kind === "internet" || r.kind === "to-router";
+  $("#ct-alias-row").hidden = !canName;
+  if (canName && ct.aliasKey !== key) { ct.aliasKey = key; $("#ct-alias").value = r.src_alias || "" }
 }
-function ctSetFilter(k, v){ ct.f[k] = v; store.set("ctf", ct.f); ct.rows = []; ct.sel = null; $("#ct-detail").hidden = true; refreshConns() }
+function ctSetFilter(k, v){ ct.f[k] = v; store.set("ctf", ct.f); ct.nextTop = 0; ct.rows = []; ct.sel = null; $("#ct-detail").hidden = true; refreshConns() }
 function ctLoadFilters(){
   const f = ct.f; $("#ct-range").value = f.range || "live"; $("#ct-custom").hidden = f.range !== "custom";
   for (const k of ["q","proto","kind","state","port"]) $("#ct-" + k).value = f[k] || "";
@@ -1045,11 +1101,18 @@ $("#ct-more").addEventListener("click", () => refreshConns(true));
 $("#ct-csv").addEventListener("click", () => { location.href = "/api/connections.csv?" + ctParams() });
 $("#ct-rows").addEventListener("click", e => { const tr = e.target.closest("tr[data-id]"); if (!tr || (window.getSelection() + "")) return;
   ct.sel = +tr.dataset.id; renderConns(); $("#ct-detail").scrollIntoView({behavior: "smooth", block: "nearest"}) });
+$("#ct-alias-save").addEventListener("click", async () => {
+  try { await post("/api/conntrace/device", {key: ct.aliasKey, name: $("#ct-alias").value});
+        toast("Device name saved."); ct.nextSummary = ct.nextTop = 0; refreshConns() } catch (err) { toast("Error: " + err.message, true) } });
+$("#ct-topdst").addEventListener("click", e => { const el = e.target.closest("[data-q]"); if (!el) return;
+  $("#ct-q").value = el.dataset.q; ctSetFilter("q", el.dataset.q) });
+$("#ct-topdev").addEventListener("click", e => { const el = e.target.closest("[data-src]"); if (!el) return;
+  ct.f.src = el.dataset.src; $("#ct-src").value = el.dataset.src; ctSetFilter("src", el.dataset.src) });
 $("#ct-dclose").addEventListener("click", () => { ct.sel = null; $("#ct-detail").hidden = true; renderConns() });
 $("#ct-save").addEventListener("click", async () => {
   const days = parseInt($("#ct-days").value, 10);
   if (!(days >= 1 && days <= 365)) return toast("Keep between 1 and 365 days", true);
-  try { await post("/api/conntrace/settings", {enabled: $("#ct-on").checked, dns_names: $("#ct-names").checked, retention_days: days});
+  try { await post("/api/conntrace/settings", {enabled: $("#ct-on").checked, dns_names: $("#ct-names").checked, ip_lookups: $("#ct-lookups").checked, retention_days: days});
         toast("Connection log settings saved."); refreshConnSummary() } catch (err) { toast("Error: " + err.message, true) } });
 $("#ct-clear").addEventListener("click", async () => {
   if (!confirm("Delete all finished connections from the history? Open connections stay. This cannot be undone.")) return;
