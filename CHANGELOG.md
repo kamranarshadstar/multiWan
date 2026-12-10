@@ -4,6 +4,22 @@ The running version is shown in the Web UI header and under Settings → About t
 installation. The version number is in `multiwan/__init__.py` and `pyproject.toml`
 (kept equal by a test); `install.sh` also records the exact git commit it installed.
 
+## 0.16.1 (2026-12-10)
+- **Code split into smaller files (no change in behaviour).**
+  - `daemon.py` (1,282 lines) is now the entry point (301 lines). The `Router`'s methods
+    moved, unchanged, into `router_lifecycle.py` (adapter state machine),
+    `router_traffic.py` (balancing), `router_actions.py` (Web UI actions) and
+    `router_supervision.py` (self-healing, guard, Web UI supervision), with states and
+    timings in `router_adapter.py`. Every function was checked to be byte-for-byte the same
+    as before; `multiwan.daemon` still exports the same names.
+  - `static/index.html` (1,240 lines) is now markup only (281 lines). Styles are in
+    `static/app.css`, and the scripts are in `static/js/`, one file per tab or topic. The
+    server joins the scripts into one `/static/app.js`, so the browser still makes one
+    request for them.
+- **Stricter Web UI security policy:** with no inline script left, the browser now refuses
+  to run any JavaScript that is not one of the router's own files.
+- Python 3.8 compatibility restored in the connection log (a 3.9-only dict merge).
+
 ## 0.16.0 (2026-12-08)
 - **The Web UI talks to the router over one long-lived WebSocket per page.** Before, the
   page asked for new data about twice a second and the server closed the connection after

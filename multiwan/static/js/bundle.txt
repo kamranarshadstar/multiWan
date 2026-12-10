@@ -1,0 +1,12 @@
+# The Web UI's scripts, in load order. The server joins them into /static/app.js, so the
+# browser downloads one file (one request) while the source stays split by topic.
+core.js
+net.js
+overview.js
+balance.js
+update.js
+diagnostics.js
+dhcp.js
+settings.js
+conns.js
+main.js

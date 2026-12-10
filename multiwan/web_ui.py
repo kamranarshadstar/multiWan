@@ -87,6 +87,36 @@ def live_payload(db: Database, lan_iface: str, sysfs: str = SYSFS_NET, proc: str
         "system": _system(),
     }
 MAX_BODY = 16 * 1024
+STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
+STATIC_RE = re.compile(r"^(js/)?[a-z0-9_-]{1,40}\.(js|css)$")
+
+
+def js_bundle(static_dir: str = STATIC_DIR) -> bytes:
+    """static/js/*.js joined in the order of static/js/bundle.txt (one download for the page)."""
+    out = []
+    with open(os.path.join(static_dir, "js", "bundle.txt")) as fh:
+        names = [ln.strip() for ln in fh if ln.strip() and not ln.startswith("#")]
+    for name in names:
+        with open(os.path.join(static_dir, "js", name), encoding="utf-8") as fh:
+            out.append(f"/* ---- {name} ---- */\n" + fh.read())
+    return "\n".join(out).encode()
+
+
+def static_file(rel: str) -> Optional[tuple]:
+    """(bytes, content type) for a file of the Web UI, or None. Only plain names under
+    static/ and static/js/: no path tricks can reach anything else."""
+    if rel == "app.js":
+        try:
+            return js_bundle(), STATIC_TYPES[".js"]
+        except OSError:
+            return None
+    if not STATIC_RE.match(rel):
+        return None
+    try:
+        with open(os.path.join(STATIC_DIR, rel), "rb") as fh:
+            return fh.read(), STATIC_TYPES[os.path.splitext(rel)[1]]
+    except OSError:
+        return None
 
 
 def check_bind_address(bind: str, lan_iface: str, iface_addrs: Optional[list] = None) -> None:
@@ -163,7 +193,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy",
-                         "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'")
+                         # scripts only from the router's own files: no inline JavaScript can run
+                         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                         "object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(body)
 
@@ -245,6 +277,12 @@ class Handler(BaseHTTPRequestHandler):
         elif path.path in ("/", "/index.html"):
             with open(os.path.join(STATIC_DIR, "index.html"), "rb") as fh:
                 self._send(200, fh.read(), "text/html; charset=utf-8")
+        elif path.path.startswith("/static/") and self._capture is None:
+            body = static_file(path.path[len("/static/"):])
+            if body is None:
+                self._json(404, {"error": "not found"})
+            else:
+                self._send(200, body[0], body[1])
         elif path.path == "/api/status":
             self._json(200, status_payload(self.db, self.lan_iface))
         elif path.path == "/api/dhcp":

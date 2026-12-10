@@ -421,7 +421,7 @@ class TraceStore:
                 f"FROM conns c LEFT JOIN ipinfo i ON i.ip = c.dst LEFT JOIN devices d ON d.key = "
                 f"(CASE WHEN c.src_mac != '' THEN c.src_mac ELSE 'ip:' || c.src END){where} "
                 f"GROUP BY c.dst, c.dport ORDER BY SUM(c.bytes_in + c.bytes_out) DESC LIMIT 3000", p):
-            e = self.enrich(dict(r) | {"src": "", "src_mac": ""}, lan_net, lan_ip)
+            e = self.enrich({**dict(r), "src": "", "src_mac": ""}, lan_net, lan_ip)
             label = e["service"] or e["dst_org"] or e["dst_name"] or e["dst_special"] or e["dst"]
             d = dests.setdefault(label, {"label": label, "category": e["category"], "bytes_in": 0, "bytes_out": 0,
                                          "conns": 0, "cc": set(), "org": e["dst_org"] or ""})
@@ -440,7 +440,7 @@ class TraceStore:
                 f"COUNT(*) AS n FROM conns c LEFT JOIN ipinfo i ON i.ip = c.dst LEFT JOIN devices d ON d.key = "
                 f"(CASE WHEN c.src_mac != '' THEN c.src_mac ELSE 'ip:' || c.src END){where} "
                 f"GROUP BY c.src ORDER BY SUM(c.bytes_in + c.bytes_out) DESC LIMIT ?", p + [n]):
-            e = self.enrich(dict(r) | {"dst": "", "dport": None}, lan_net, lan_ip)
+            e = self.enrich({**dict(r), "dst": "", "dport": None}, lan_net, lan_ip)
             devs.append({"src": r["src"], "label": e["src_label"], "vendor": e["src_vendor"],
                          "bytes_in": r["bin"] or 0, "bytes_out": r["bout"] or 0, "conns": r["n"]})
         return {"destinations": top_dst, "devices": devs}
@@ -455,7 +455,7 @@ class TraceStore:
                 "ON d.key = (CASE WHEN c.src_mac != '' THEN c.src_mac ELSE 'ip:' || c.src END) "
                 "WHERE c.started_at >= ? AND c.kind IN ('internet','to-router') GROUP BY c.src ORDER BY n DESC LIMIT 100",
                 (since,)):
-            e = self.enrich(dict(r) | {"dst": "", "kind": "internet"})
+            e = self.enrich({**dict(r), "dst": "", "kind": "internet"})
             devices.append({"src": r["src"], "name": e["src_label"] if e["src_label"] != r["src"] else "", "n": r["n"]})
         wans = [r[0] for r in c.execute("SELECT DISTINCT wan FROM conns WHERE started_at >= ? AND wan != ''", (since,))]
         try:

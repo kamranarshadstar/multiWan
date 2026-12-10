@@ -161,8 +161,23 @@ The Web UI stores the SSID, password, band (`5ghz` / `2.4ghz` / `any`), rotation
 | `multiwan/wifi_manager.py` | Discovery, wpa_supplicant, MAC changes, DHCP, `iw` metrics |
 | `multiwan/dhcp_hook.sh` | DHCP client hook: sets the address only and writes the lease file; no routes |
 | `multiwan/net_engine.py` | nftables ruleset (atomic `nft -f`), routing tables, `ip rule`, conntrack |
-| `multiwan/daemon.py` | Lock-guarded loop and per-adapter state machine |
-| `multiwan/web_ui.py` | Ethernet-only dashboard and JSON API |
+| `multiwan/daemon.py` | Entry point: start-up, wiring, the `Router` class (shared state, main tick, shutdown) |
+| `multiwan/router_adapter.py` | Adapter states and timings, the `Adapter` record, the WAN health probe |
+| `multiwan/router_lifecycle.py` | Per-adapter state machine: hotplug, association, DHCP, health, MAC rotation, on/off |
+| `multiwan/router_traffic.py` | Balancer sync, host DNS, traffic metrics, reweighting, killing connections |
+| `multiwan/router_actions.py` | Actions queued from the Web UI: diagnostics, reconnect, LAN take-over, updates |
+| `multiwan/router_supervision.py` | Persistence, build checks, forwarding, guard, connection log, self-healing, Web UI supervision |
+| `multiwan/balancer.py` / `guard.py` / `updater.py` | Load-balancing maths / conflict guard and boss mode / automatic updates |
+| `multiwan/conntrace.py` / `enrich.py` | Connection log recorder and database / service, owner and device-maker enrichment |
+| `multiwan/setup_system.py` | Installer: prerequisites, firmware, SSH, conflicting packages |
+| `multiwan/web_ui.py` | Ethernet-only Web UI server and JSON API |
+| `multiwan/websocket.py` / `ws_hub.py` | WebSocket protocol / live updates shared by all open pages |
+| `multiwan/static/index.html`, `app.css` | The page's markup and styles |
+| `multiwan/static/js/*.js` | The page's scripts by topic (`core`, `net`, `overview`, `balance`, `update`, `diagnostics`, `dhcp`, `settings`, `conns`, `main`). Served joined as `/static/app.js` in the order of `static/js/bundle.txt`; add new files there. |
+
+`Router` is assembled from the four `router_*` mixins: each holds the methods for one topic
+and works on the router's shared state (`self.adapters`, `self.db`, ...). The page loads no
+inline JavaScript, so the Web UI's security policy forbids it.
 
 ## Tests
 
