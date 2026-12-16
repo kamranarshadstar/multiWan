@@ -4,6 +4,17 @@ The running version is shown in the Web UI header and under Settings → About t
 installation. The version number is in `multiwan/__init__.py` and `pyproject.toml`
 (kept equal by a test); `install.sh` also records the exact git commit it installed.
 
+## 0.17.2 (2026-12-16)
+- New network tests against a real simulated network (`tests/test_netlab.py`): a LAN
+  client, the router and three uplinks in their own network namespaces, with MultiWAN's
+  real nftables rules and routes. They check balancing and weights, that open
+  connections stay on their uplink, that an unplugged uplink loses no new connections,
+  "kill connections", address translation (the internet never sees the LAN address),
+  TTL, and the firewall in both directions. Each check was confirmed to fail when the
+  rule it guards is removed. GitHub runs them in a separate job (with root) on every
+  push, so updates are only installed when they pass too. No change to the router
+  itself.
+
 ## 0.17.1 (2026-12-16)
 - Test fix found by the new GitHub test runs: one LAN take-over test started the real
   `dnsmasq` program, so it failed on machines without dnsmasq (and, where installed,

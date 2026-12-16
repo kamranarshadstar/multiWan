@@ -192,6 +192,25 @@ staggered rotation with one adapter offline at most, draining, hotplug, timeouts
 backoff, health degradation, lease changes and settings pushes. They also cover the Web
 UI's bind guard, CSRF protection and password masking.
 
+### Network tests (real kernel, simulated network)
+
+```bash
+sudo python3 -m pytest -v tests/test_netlab.py
+```
+
+`tests/test_netlab.py` builds a small network out of Linux network namespaces joined by
+virtual cables: a LAN client, the router and three uplinks, each uplink answering as "the
+internet" on 203.0.113.80. MultiWAN's own `NetEngine` sets up the router with real
+nftables rules and routes, exactly as the daemon does. The tests check that new
+connections take turns across the uplinks (and follow the weights), that an open
+connection stays on its uplink, that an unplugged uplink loses no new connections, that
+"kill connections" resets only that uplink's connections, that the internet sees each
+uplink's address and never the LAN address (and a normal TTL), and that nothing from the
+uplink side can reach the router or LAN devices, nor LAN devices the uplinks' own
+networks. It needs root and touches nothing outside its namespaces; without root the
+tests are skipped. GitHub runs them in their own job on every push, so the updater only
+installs versions that passed them. Wi-Fi itself is not simulated: the cables are veth.
+
 ## Notes and limits
 
 - Hardware-dependent behaviour (real association, DHCP, driver MAC support) can only be
