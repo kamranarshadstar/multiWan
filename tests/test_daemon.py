@@ -498,3 +498,18 @@ def test_new_wifi_settings_do_not_turn_an_adapter_back_on(env):
     db.set_wifi_config("OtherNet", "password2", "5ghz", 86400, 900)
     run(r, clock, 6)
     assert r.adapters["wlan1"].state == DISABLED and r.adapters["wlan0"].state == ACTIVE
+
+
+def test_install_anyway_tells_the_updater_to_skip_the_test_check(env, tmp_path, monkeypatch):
+    import multiwan.router_actions as ra
+    flag = tmp_path / "update_now"
+    monkeypatch.setattr(ra, "UPDATE_NOW_FLAG", str(flag))
+    r, db, clock, *_ = env()
+    r.r.dry_run = False
+    started = []
+    r.r.which = lambda name: "/bin/" + name
+    r.r.run = lambda args, **kw: started.append(args) or type("Res", (), {"ok": True, "out": "", "err": ""})()
+    ok, _ = r.start_update(True, force=True)
+    assert ok and flag.read_text() == "force" and started[-1][-1] == "multiwan-update.service"
+    ok, _ = r.start_update(True)
+    assert ok and flag.read_text() != "force"

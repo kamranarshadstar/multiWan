@@ -65,10 +65,12 @@ def world(tmp_path, monkeypatch):
         return real_run(args, cwd=cwd, timeout=timeout, env=env)
     u.run = run
     calls = []
+    results = {}  # commit -> GitHub test state; anything not listed has passed
+    u.tests = lambda repo, c: (calls.append(("tests", c[:7])) or (results.get(c, "passed"), f"{results.get(c, 'passed')}: tests"))
     u.verify_candidate = lambda c: (calls.append(("verify", c)) or (True, "ok"))
     u.backup = lambda: calls.append(("backup",))
     u.restore = lambda: calls.append(("restore",))
-    return dict(u=u, db=db, commit=commit, installed=installed, c1=c1, calls=calls, origin=origin)
+    return dict(u=u, db=db, commit=commit, installed=installed, c1=c1, calls=calls, origin=origin, results=results)
 
 
 def test_up_to_date(world):
@@ -83,14 +85,14 @@ def test_newer_available_outside_window_waits(world, monkeypatch):
     assert world["u"].check() == "available"
     st = world["db"].get_state("update")
     assert st["latest_version"] == "1.1.0" and st["latest_commit"] == c2[:7] and st["changes"]
-    assert world["calls"] == []
+    assert [c[0] for c in world["calls"]] == ["tests"]
 
 
 def test_auto_off_never_installs(world):
     world["commit"]("1.1.0")
     world["db"].set_state("update_settings", {"auto": False, "window": "any"})
     assert world["u"].check() == "available"
-    assert world["calls"] == []
+    assert [c[0] for c in world["calls"]] == ["tests"]
 
 
 def test_local_build_not_on_github_is_never_replaced(world):
@@ -109,7 +111,7 @@ def test_install_success_and_rollback(world, monkeypatch):
     u.run = lambda args, **kw: (0, "installed") if args[:1] == ["sh"] else real_run(args, **kw)
     u.verify_running = lambda c: (True, "fine")
     assert u.check() == "updated"
-    assert [c[0] for c in world["calls"]] == ["verify", "backup"]
+    assert [c[0] for c in world["calls"]] == ["tests", "verify", "backup"]
     assert db.get_state("update")["installed_version"] == "1.1.0"
 
     world["installed"](c2)
@@ -142,3 +144,112 @@ def test_nonzero_install_exit_but_healthy_is_kept(world):
     assert u.check() == "updated"
     assert ("restore",) not in world["calls"]
     assert "exit 1" in db.get_state("update")["message"]
+
+
+# ------------------------------------------------------------------ tests on GitHub gate
+def _install_ok(u, real=None):
+    real = u.run
+    u.run = lambda args, **kw: (0, "installed") if args[:1] == ["sh"] else real(args, **kw)
+    u.verify_running = lambda c: (True, "fine")
+
+
+def test_failed_tests_are_never_installed_but_can_be_forced(world):
+    u, db = world["u"], world["db"]
+    c2 = world["commit"]("1.1.0")
+    world["results"][c2] = "failed"
+    db.set_state("update_settings", {"auto": True, "window": "any"})
+    _install_ok(u)
+    assert u.check() == "tests_failed"
+    assert u.check(install_now=True) == "tests_failed"  # "Install now" still respects the tests
+    st = db.get_state("update")
+    assert st["tests"] == "failed" and "not installed" in st["message"] and st["available"]
+    assert not any(c[0] == "backup" for c in world["calls"])
+    assert u.check(install_now=True, force=True) == "updated"  # "Install anyway"
+    assert db.get_state("update")["tests"] == "skipped"
+
+
+def test_running_or_missing_results_wait(world):
+    u, db = world["u"], world["db"]
+    c2 = world["commit"]("1.1.0")
+    db.set_state("update_settings", {"auto": True, "window": "any"})
+    for state, word in (("running", "still running"), ("none", "no test results"), ("unknown", "unknown: tests")):
+        world["results"][c2] = state
+        assert u.check() == "waiting_tests"
+        assert word in db.get_state("update")["message"] and db.get_state("update")["tests"] == state
+    assert not any(c[0] == "backup" for c in world["calls"])
+
+
+def test_falls_back_to_newest_passing_commit_past_failed_ones(world):
+    u, db = world["u"], world["db"]
+    c2 = world["commit"]("1.1.0")
+    c3 = world["commit"]("1.2.0")
+    c4 = world["commit"]("1.3.0")
+    world["results"].update({c4: "failed", c3: "failed", c2: "passed"})
+    db.set_state("update_settings", {"auto": True, "window": "any"})
+    _install_ok(u)
+    assert u.check() == "updated"
+    st = db.get_state("update")
+    assert st["installed_version"] == "1.1.0" and st["installed_commit"] == c2[:7]
+    assert "the newest version that passed" in st["tests_detail"] and c4[:7] in st["tests_detail"]
+    assert [c[1] for c in world["calls"] if c[0] == "tests"] == [c4[:7], c3[:7], c2[:7]]
+
+
+def test_a_commit_still_being_tested_is_waited_for_not_skipped(world):
+    u, db = world["u"], world["db"]
+    c2 = world["commit"]("1.1.0")
+    c3 = world["commit"]("1.2.0")
+    world["results"].update({c3: "running", c2: "passed"})
+    db.set_state("update_settings", {"auto": True, "window": "any"})
+    assert u.check() == "waiting_tests"  # would otherwise restart twice within the hour
+
+
+def test_test_check_can_be_turned_off(world):
+    u, db = world["u"], world["db"]
+    c2 = world["commit"]("1.1.0")
+    world["results"][c2] = "failed"
+    db.set_state("update_settings", {"auto": True, "window": "any", "require_tests": False})
+    _install_ok(u)
+    assert u.check() == "updated"
+    assert not any(c[0] == "tests" for c in world["calls"])
+
+
+def test_stable_channel_follows_release_tags(world):
+    u, db, origin = world["u"], world["db"], world["origin"]
+    db.set_state("update_settings", {"auto": True, "window": "any", "channel": "stable"})
+    world["commit"]("1.1.0")
+    assert u.check() == "no_release"
+    _git(origin, "tag", "v1.1.0")
+    world["commit"]("1.2.0-dev")  # newer, but not released
+    _install_ok(u)
+    assert u.check() == "updated"
+    assert db.get_state("update")["installed_version"] == "1.1.0"
+
+
+def test_github_results_are_read_correctly():
+    import urllib.error
+    run = lambda name, status="completed", conclusion="success": {  # noqa: E731
+        "name": name, "status": status, "conclusion": conclusion, "app": {"slug": "github-actions"}}
+    repo = "https://github.com/kamranarshadstar/multiWan.git"
+    seen = []
+
+    def answer(data):
+        return lambda url: seen.append(url) or data
+    assert up.test_results(repo, "abc", answer({"check_runs": [run("tests (3.8)"), run("tests (3.13)")]}))[0] == "passed"
+    assert seen[0] == "https://api.github.com/repos/kamranarshadstar/multiWan/commits/abc/check-runs?per_page=100"
+    st, detail = up.test_results(repo, "abc", answer({"check_runs": [run("tests (3.8)", conclusion="failure"),
+                                                                     run("tests (3.13)", "in_progress", None)]}))
+    assert st == "failed" and "tests (3.8)" in detail
+    assert up.test_results(repo, "abc", answer({"check_runs": [run("a"), run("b", "queued", None)]}))[0] == "running"
+    assert up.test_results(repo, "abc", answer({"check_runs": []}))[0] == "none"
+    other = {"name": "x", "status": "completed", "conclusion": "failure", "app": {"slug": "some-other-app"}}
+    assert up.test_results(repo, "abc", answer({"check_runs": [run("tests"), other]}))[0] == "passed"  # only ours count
+
+    def http(code):
+        def f(url):
+            raise urllib.error.HTTPError(url, code, "x", {}, None)
+        return f
+    assert up.test_results(repo, "abc", http(404)) == ("unknown", "GitHub did not show test results (is the repository private?)")
+    assert "limit" in up.test_results(repo, "abc", http(403))[1]
+    assert up.test_results(repo, "abc", lambda u: (_ for _ in ()).throw(OSError("offline")))[0] == "unknown"
+    assert up.test_results("https://gitlab.com/u/r.git", "abc", answer({}))[0] == "unknown"
+    assert up.github_repo("https://github.com/u/r") == ("u", "r") and up.github_repo("https://github.com/u/r.git/") == ("u", "r")

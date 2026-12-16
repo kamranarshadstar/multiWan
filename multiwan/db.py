@@ -97,7 +97,7 @@ MIGRATIONS = [
     ("adapters", "link_mbps", "REAL"),
 ]
 
-ACTIONS = ("diagnose", "reconnect", "rotate", "reapply", "update_check", "update_install", "kill",
+ACTIONS = ("diagnose", "reconnect", "rotate", "reapply", "update_check", "update_install", "update_force", "kill",
            "lan_takeover", "lan_giveback", "adapter_off", "adapter_on")
 
 ADAPTER_COLUMNS = (

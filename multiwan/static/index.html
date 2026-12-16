@@ -265,13 +265,19 @@
       <form id="updform" class="row" style="padding:4px 16px 0;gap:14px">
         <label class="check"><input type="checkbox" name="auto"> Install updates automatically</label>
         <label class="row" style="gap:6px">between <input name="window" style="width:120px" placeholder="03:00-05:00"></label>
+        <label class="row" style="gap:6px">Follow <select name="channel">
+          <option value="main">every tested change (main)</option><option value="stable">releases only (tags like v1.2.3)</option></select></label>
+        <label class="check"><input type="checkbox" name="require_tests"> Only versions that passed their tests on GitHub</label>
         <button type="submit">Save</button>
         <span class="spacer"></span>
         <button type="button" id="upd-check">Check now</button>
         <button type="button" class="primary" id="upd-install" hidden>Install update now</button>
+        <button type="button" class="danger" id="upd-force" hidden>Install anyway</button>
       </form>
-      <div class="help" style="padding:8px 16px 0">Updates come from GitHub (branch main). Each one is tested before it is installed and
-        rolled back automatically if MultiWAN does not come back healthy. Installing restarts the Wi-Fi uplinks (about 30 s without
+      <div class="help" style="padding:8px 16px 0">Updates come from GitHub (branch main). GitHub runs the full test suite on every
+        change; the router installs only versions that passed (if the newest failed, the newest one that passed), checks them again
+        itself, and rolls back automatically if MultiWAN does not come back healthy. "Releases only" waits for versions you mark as a
+        release on GitHub. Installing restarts the Wi-Fi uplinks (about 30 s without
         internet), so automatic installs wait for the time window. Use "any" for no window.</div>
     </div>
   </section>

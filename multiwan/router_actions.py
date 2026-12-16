@@ -6,7 +6,7 @@ import threading
 import time
 from typing import Dict
 
-from .updater import NOW_FLAG as UPDATE_NOW_FLAG
+from .updater import FORCE_WORD as UPDATE_FORCE_WORD, NOW_FLAG as UPDATE_NOW_FLAG
 from .diagnostics import adapter_diagnostics, summarize, system_diagnostics
 
 from .router_adapter import NEW, ACTIVE, DEGRADED, DRAINING, DISABLED, guard_settings
@@ -25,8 +25,9 @@ class ActionsMixin:
                     self._start_diagnostics(act["id"], target)
                     busy = ("diagnose",)
                     continue
-                if name in ("update_check", "update_install"):
-                    self.db.finish_action(act["id"], *self.start_update(name == "update_install"))
+                if name in ("update_check", "update_install", "update_force"):
+                    self.db.finish_action(act["id"], *self.start_update(name != "update_check",
+                                                                        force=name == "update_force"))
                     continue
                 if name == "lan_takeover":
                     self.db.finish_action(act["id"], *self.take_over_lan())
@@ -115,18 +116,19 @@ class ActionsMixin:
             msg += " Imported its address pool, lease time and fixed addresses" + note + "."
         return True, msg
 
-    def start_update(self, install: bool) -> tuple:
+    def start_update(self, install: bool, force: bool = False) -> tuple:
         """Hand over to multiwan-update.service: a separate unit, so it survives this
         daemon being restarted by the install it performs."""
         if self.r.dry_run or not self.r.which("systemctl"):
             return False, "updates need systemd"
         if install:
             with open(UPDATE_NOW_FLAG, "w") as fh:
-                fh.write(str(time.time()))
+                fh.write(UPDATE_FORCE_WORD if force else str(time.time()))
         res = self.r.run(["systemctl", "start", "--no-block", "multiwan-update.service"], timeout=15)
         if not res.ok:
             return False, f"could not start the updater: {(res.err or res.out).strip()[:200]}"
-        self.log.info("update " + ("install" if install else "check") + " requested from the Web UI")
+        self.log.info("update " + ("install without the test check" if force else "install" if install else "check")
+                      + " requested from the Web UI")
         return True, ("installing the update if one is available; the Wi-Fi uplinks restart for ~30 s"
                       if install else "checking GitHub for updates")
 

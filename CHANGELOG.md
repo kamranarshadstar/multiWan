@@ -4,6 +4,28 @@ The running version is shown in the Web UI header and under Settings → About t
 installation. The version number is in `multiwan/__init__.py` and `pyproject.toml`
 (kept equal by a test); `install.sh` also records the exact git commit it installed.
 
+## 0.17.0 (2026-12-16)
+- **Checked automatic updates: the router installs only versions that passed their tests
+  on GitHub.** Before, every push to `main` was installed within hours, and nothing tested
+  it first.
+  - **GitHub Actions** (`.github/workflows/tests.yml`) runs pyflakes, a shell syntax check
+    and the full test suite on Python 3.8, 3.9, 3.10, 3.11, 3.12 and 3.13 for every push.
+  - **The updater asks GitHub** for the commit's results before installing. Passed: it
+    installs (inside the update window, as before). Failed: not installed. If the newest
+    commit failed, it takes the newest of the commits before it that passed (up to 5
+    back). Still running, or no results yet: it waits for the next hourly check instead
+    of installing an older version, so the router does not restart twice. GitHub
+    unreachable: it waits too, and says so.
+  - **"Releases only" channel:** follow only commits tagged like `v1.2.3` instead of every
+    tested change on `main`.
+  - **"Install anyway"** in Settings installs a version whose tests failed or have not
+    finished, once, after a warning. The test check can also be switched off in the
+    update settings (with a warning, and logged).
+  - Settings → Version & updates shows a **Tests on GitHub** line (passed, failed,
+    running) with the commit and which test run failed.
+  - The rollback safety net is unchanged: the router still checks a new version itself and
+    rolls back if it does not come back healthy.
+
 ## 0.16.1 (2026-12-10)
 - **Code split into smaller files (no change in behaviour).**
   - `daemon.py` (1,282 lines) is now the entry point (301 lines). The `Router`'s methods

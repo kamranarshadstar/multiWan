@@ -7,7 +7,12 @@ Run by ``multiwan-update.timer`` (hourly) as ``python3 -m multiwan.updater``:
 2. compare with the installed commit (BUILD.json). Only *forward* updates are installed:
    the installed commit must be an ancestor of GitHub's. A build installed from unpushed
    local commits, or a GitHub branch that went backwards, is never "updated";
-3. if newer, and automatic updates are on, and it is inside the update window (default
+3. only a version that passed its tests on GitHub (GitHub Actions, see
+   .github/workflows/tests.yml) is installed. If the newest commit failed or is still being
+   tested, the newest of the last few commits that passed is used instead. Channel
+   ``stable`` follows release tags (``v1.2.3``) instead of every commit. "Install anyway"
+   in the Web UI skips this check;
+4. if newer, and automatic updates are on, and it is inside the update window (default
    03:00-05:00, because restarting MultiWAN drops the Wi-Fi uplinks for ~30 s), or an
    install was requested from the Web UI:
    - check the new code: every module compiles and imports; the test suite passes if
@@ -31,6 +36,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
@@ -49,7 +55,14 @@ UNITS = ("multiwan.service", "multiwan-update.service", "multiwan-update.timer")
 DB_PATH = os.path.join(STATE_DIR, "multiwan.db")
 CONFIG_PATH = "/etc/multiwan/multiwan.json"
 VERIFY_SEC = 150
-DEFAULT_SETTINGS = {"auto": True, "window": "03:00-05:00", "branch": "main"}
+DEFAULT_SETTINGS = {"auto": True, "window": "03:00-05:00", "branch": "main",
+                    "require_tests": True,  # only install versions whose GitHub tests passed
+                    "channel": "main"}      # "main": every tested commit; "stable": release tags only
+CHANNELS = ("main", "stable")
+FORCE_WORD = "force"  # NOW_FLAG content: install even without passing tests
+LOOKBACK = 5  # newest commits checked for a passing test run when the tip has none
+GITHUB_API = "https://api.github.com"
+FAILED = ("failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale")
 
 _GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/true", "LC_ALL": "C"}
 
@@ -79,6 +92,52 @@ def valid_window(window: str) -> bool:
         and int(m.group(4)) < 60
 
 
+def github_repo(url: str) -> Optional[Tuple[str, str]]:
+    """('owner', 'repo') for an https://github.com/owner/repo(.git) address, else None."""
+    m = re.fullmatch(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?", url or "")
+    return (m.group(1), m.group(2)) if m else None
+
+
+def _get_json(url: str, timeout: float = 15) -> object:
+    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
+                                               "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "multiwan-updater"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def test_results(repo: str, commit: str, get_json=_get_json) -> Tuple[str, str]:
+    """GitHub Actions results for ``commit``: ('passed'|'failed'|'running'|'none'|'unknown', detail).
+
+    Public repositories need no token (GitHub allows 60 such requests an hour; the updater
+    runs hourly and makes at most a few)."""
+    gh = github_repo(repo)
+    if not gh:
+        return "unknown", "the router was not installed from github.com, so test results cannot be checked"
+    url = f"{GITHUB_API}/repos/{gh[0]}/{gh[1]}/commits/{commit}/check-runs?per_page=100"
+    try:
+        data = get_json(url)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return "unknown", "GitHub did not show test results (is the repository private?)"
+        if exc.code in (403, 429):
+            return "unknown", "GitHub's request limit was reached; trying again next hour"
+        return "unknown", f"GitHub answered {exc.code}"
+    except Exception as exc:  # offline, DNS, timeout, bad JSON
+        return "unknown", f"could not reach GitHub: {exc}"
+    runs = [r for r in (data or {}).get("check_runs", []) if isinstance(r, dict)]
+    ours = [r for r in runs if (r.get("app") or {}).get("slug") == "github-actions"] or runs
+    if not ours:
+        return "none", "no test results on GitHub for this version yet"
+    names = lambda rs: ", ".join(sorted({str(r.get("name", "?")) for r in rs}))  # noqa: E731
+    bad = [r for r in ours if r.get("status") == "completed" and r.get("conclusion") in FAILED]
+    if bad:
+        return "failed", f"failed: {names(bad)}"
+    running = [r for r in ours if r.get("status") != "completed"]
+    if running:
+        return "running", f"still running: {names(running)}"
+    return "passed", f"passed: {names(ours)}"
+
+
 def settings(db: Database) -> Dict[str, object]:
     s = dict(DEFAULT_SETTINGS)
     s.update(db.get_state("update_settings", {}) or {})
@@ -88,6 +147,7 @@ def settings(db: Database) -> Dict[str, object]:
 class Updater:
     def __init__(self, db: Database, log_path: str = LOG_FILE) -> None:
         self.db = db
+        self.tests = test_results  # (repo, commit) -> (state, detail); replaced in tests
         self.log_path = log_path
         self.status: Dict[str, object] = dict(db.get_state("update", {}) or {})
 
@@ -139,6 +199,43 @@ class Updater:
                 return None
         rc, out = self.git("rev-parse", f"refs/remotes/origin/{branch}")
         return out.strip() if rc == 0 else None
+
+    def latest_release(self, branch: str) -> Optional[str]:
+        """Newest release tag (v1.2.3) on ``branch``, as a full commit id; None if there is none."""
+        self.git("fetch", "--quiet", "--force", "--prune", "--prune-tags", "origin",
+                 "+refs/tags/v*:refs/tags/v*", timeout=300)
+        rc, out = self.git("tag", "--list", "v[0-9]*", "--merged", f"refs/remotes/origin/{branch}",
+                           "--sort=-v:refname")
+        tag = out.split("\n", 1)[0].strip() if rc == 0 else ""
+        if not tag:
+            return None
+        rc, out = self.git("rev-parse", f"refs/tags/{tag}^{{commit}}")
+        return out.strip() if rc == 0 else None
+
+    def tested_target(self, repo: str, installed: str, latest: str, channel: str) -> Tuple[Optional[str], str, str]:
+        """The newest commit after ``installed`` whose tests passed: (commit or None, state, detail).
+
+        On ``main``, commits whose tests *failed* are skipped back to the newest that passed
+        (at most LOOKBACK), so one broken push does not hold back the good one before it. A
+        commit still being tested is waited for, not skipped: that would restart the router
+        twice. A release (``stable``) is taken as it is."""
+        if channel == "stable":
+            cands = [latest]
+        else:
+            rc, out = self.git("rev-list", "--first-parent", f"--max-count={LOOKBACK}", f"{installed}..{latest}")
+            cands = out.split() if rc == 0 and out.strip() else [latest]
+        first = None
+        for c in cands:
+            state, detail = self.tests(repo, c)
+            if first is None:
+                first = (state, detail)
+            if state == "passed":
+                if c != latest:
+                    detail = f"{detail} (the newest version that passed; {cands[0][:7]} failed its tests)"
+                return c, state, detail
+            if state != "failed":
+                break  # still testing, or no answer: wait for it rather than install an older one now
+        return None, first[0], first[1]
 
     def latest_version(self, commit: str) -> str:
         rc, out = self.git("show", f"{commit}:multiwan/__init__.py")
@@ -239,7 +336,9 @@ class Updater:
         return False, last
 
     # -- main ----------------------------------------------------------------
-    def check(self, install_now: bool = False, check_only: bool = False) -> str:
+    def check(self, install_now: bool = False, check_only: bool = False, force: bool = False) -> str:
+        """``install_now``: ignore the time window and automatic-updates switch (Web UI "Install
+        now"). ``force``: also install a version without passing tests ("Install anyway")."""
         cfg = settings(self.db)
         info = build_info(BUILD_FILE)
         installed = str(info.get("commit") or "")
@@ -255,6 +354,15 @@ class Updater:
             latest = self.fetch(repo, branch)
             if not latest:
                 return "error"
+            channel = str(cfg.get("channel") or "main")
+            self.publish(channel=channel)
+            if channel == "stable":
+                latest = self.latest_release(branch)
+                if not latest:
+                    self.publish(result="no_release", available=False, changes=[], tests=None,
+                                 message="no release on GitHub yet (a tag like v1.2.3 on main); "
+                                         "switch to every tested change to follow main")
+                    return "no_release"
             version = self.latest_version(latest)
             self.publish(latest_commit=latest[:7], latest_version=version)
             if not installed:
@@ -269,6 +377,25 @@ class Updater:
                              message=f"installed build {installed} is not on GitHub {branch} "
                                      f"(newer local build, or not pushed yet); not updating")
                 return "ahead"
+            if cfg.get("require_tests", True) and not force:
+                target, state, detail = self.tested_target(repo, installed, latest, channel)
+                self.publish(tests=state, tests_detail=detail, tests_commit=(target or latest)[:7])
+                if target is None:
+                    self.publish(available=True, changes=self.changes(installed, latest))
+                    if state == "failed":
+                        self.publish(result="tests_failed", message=f"v{version} ({latest[:7]}) is not installed: its tests on "
+                                                                    f"GitHub {detail}; waiting for a fixed version")
+                        return "tests_failed"
+                    why = {"running": "its tests are still running on GitHub",
+                           "none": "GitHub has no test results for it yet"}.get(state, detail)
+                    self.publish(result="waiting_tests", message=f"v{version} ({latest[:7]}) is waiting: {why}")
+                    return "waiting_tests"
+                if target != latest:
+                    latest, version = target, self.latest_version(target)
+                    self.publish(latest_commit=latest[:7], latest_version=version)
+            else:
+                self.publish(tests="skipped", tests_detail="installing without checking test results"
+                             if force else "test check turned off in the update settings", tests_commit=latest[:7])
             bad = (self.db.get_state("update_bad_commits", []) or [])
             self.publish(available=True, changes=self.changes(installed, latest))
             if latest[:7] in bad and not install_now:
@@ -336,6 +463,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="multiwan-update", description=__doc__.split("\n\n")[0])
     ap.add_argument("--now", action="store_true", help="install an available update immediately")
     ap.add_argument("--check-only", action="store_true", help="only check, never install")
+    ap.add_argument("--force", action="store_true", help="with --now: install even if the tests on GitHub "
+                                                         "did not pass")
     args = ap.parse_args(argv)
     if os.geteuid() != 0:
         print("run as root", file=sys.stderr)
@@ -347,13 +476,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     except BlockingIOError:
         print("an update is already running")
         return 0
-    now = args.now
-    if os.path.exists(NOW_FLAG):  # "Install now" pressed in the Web UI
+    now, force = args.now, args.now and args.force
+    if os.path.exists(NOW_FLAG):  # "Install now" (or "Install anyway") pressed in the Web UI
         now = True
+        try:
+            force = force or open(NOW_FLAG).read().strip() == FORCE_WORD
+        except OSError:
+            pass
         os.unlink(NOW_FLAG)
     db = Database(DB_PATH)
     db.init_schema()
-    result = Updater(db).check(install_now=now, check_only=args.check_only)
+    result = Updater(db).check(install_now=now, check_only=args.check_only, force=force)
     print(result)
     return 0 if result not in ("error", "rejected", "rolled_back") else 1
 

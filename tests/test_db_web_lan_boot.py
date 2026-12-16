@@ -214,6 +214,19 @@ def test_update_settings_api(db, server):
     assert st == 403
     st, _ = _req(server, "POST", "/api/actions", {"action": "update_install"}, hdr)
     assert st == 200
+    st, _ = _req(server, "POST", "/api/actions", {"action": "update_force"}, hdr)
+    assert st == 200
+    # the test-results gate is on by default; it and the channel can be changed
+    assert json.loads(_req(server, "GET", "/api/update")[1])["settings"]["require_tests"] is True
+    st, _ = _req(server, "POST", "/api/update/settings", {"auto": True, "window": "any", "require_tests": False,
+                                                           "channel": "stable"}, hdr)
+    assert st == 200
+    s = json.loads(_req(server, "GET", "/api/update")[1])["settings"]
+    assert s["require_tests"] is False and s["channel"] == "stable"
+    st, _ = _req(server, "POST", "/api/update/settings", {"auto": True, "window": "any", "channel": "nightly"}, hdr)
+    assert st == 400
+    st, _ = _req(server, "POST", "/api/update/settings", {"auto": True, "window": "any", "require_tests": "no"}, hdr)
+    assert st == 400
 
 
 def test_live_includes_router_health(db, server):

@@ -252,8 +252,15 @@ UI's bind guard, CSRF protection and password masking.
   then `git tag vX.Y.Z && git push origin main --tags`.
 - **Automatic updates.** `multiwan-update.timer` checks GitHub every hour (the repository
   `install.sh` was run from, branch `main`, over anonymous HTTPS; credentials in the git
-  remote are never stored). A newer commit is downloaded to `/var/lib/multiwan/src`,
-  checked (compiles, imports, test suite if pytest is installed), installed with its own
+  remote are never stored). **Only versions that passed their tests on GitHub are
+  installed:** GitHub Actions (`.github/workflows/tests.yml`) runs pyflakes and the full test
+  suite on Python 3.8-3.13 for every push, and the updater asks GitHub for that commit's
+  result (no token needed for a public repository). A commit whose tests failed is skipped
+  in favour of the newest one before it that passed; one still being tested is waited for.
+  "Follow releases only" installs only commits tagged `v1.2.3` (make one under Releases on
+  GitHub). "Install anyway" skips the test check once; it can also be turned off in the
+  settings. The chosen commit is downloaded to `/var/lib/multiwan/src`,
+  checked again (compiles, imports, test suite if pytest is installed), installed with its own
   `install.sh` during the update window (default 03:00-05:00, because the Wi-Fi uplinks
   restart for ~30 s), then verified: the service must stay up and the Web UI must report
   the new commit. Otherwise the previous version is restored and that commit is not tried

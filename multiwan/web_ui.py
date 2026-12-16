@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .balancer import validate_settings as validate_balance
 from .sysmon import SystemSampler, health_warnings
-from .updater import settings as update_settings, valid_window
+from .updater import CHANNELS as UPDATE_CHANNELS, settings as update_settings, valid_window
 from .version import build_info
 from .config import valid_iface
 from .conntrace import DEFAULT_SETTINGS as TRACE_DEFAULTS, TraceStore, filters_from_query, trace_db_path
@@ -426,11 +426,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "settings": clean})
         if path == "/api/update/settings":
             auto, window = data.get("auto"), str(data.get("window", "")).strip()
-            if not isinstance(auto, bool) or not valid_window(window):
-                return self._json(400, {"error": "auto must be true/false; window like 03:00-05:00 or 'any'"})
-            s = dict(self.db.get_state("update_settings", {}) or {}, auto=auto, window=window or "any")
+            cur = update_settings(self.db)
+            tests, channel = data.get("require_tests", cur["require_tests"]), data.get("channel", cur["channel"])
+            if not isinstance(auto, bool) or not valid_window(window) or not isinstance(tests, bool) \
+                    or channel not in UPDATE_CHANNELS:
+                return self._json(400, {"error": "auto and require_tests must be true/false; window like 03:00-05:00 "
+                                                 "or 'any'; channel 'main' or 'stable'"})
+            s = dict(self.db.get_state("update_settings", {}) or {}, auto=auto, window=window or "any",
+                     require_tests=tests, channel=channel)
             self.db.set_state("update_settings", s)
-            self.db.log("info", "web_ui", f"automatic updates {'on' if auto else 'off'}, window {s['window']}")
+            self.db.log("warning" if not tests else "info", "web_ui",
+                        f"automatic updates {'on' if auto else 'off'}, window {s['window']}, "
+                        f"{'releases only' if channel == 'stable' else 'every change on main'}, "
+                        f"{'only versions that passed their tests' if tests else 'WITHOUT checking test results'} "
+                        f"(from {self.client_address[0]})")
             return self._json(200, {"ok": True, "settings": update_settings(self.db)})
         if path == "/api/guard/settings":
             on, rm, boss = data.get("enabled"), data.get("remove_packages"), data.get("boss", True)
