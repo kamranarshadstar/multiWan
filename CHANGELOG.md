@@ -4,6 +4,12 @@ The running version is shown in the Web UI header and under Settings → About t
 installation. The version number is in `multiwan/__init__.py` and `pyproject.toml`
 (kept equal by a test); `install.sh` also records the exact git commit it installed.
 
+## 0.17.1 (2026-12-16)
+- Test fix found by the new GitHub test runs: one LAN take-over test started the real
+  `dnsmasq` program, so it failed on machines without dnsmasq (and, where installed,
+  briefly ran a real DNS server). It now uses a stand-in process like the other tests.
+  The whole suite was also checked with no system programs on the PATH.
+
 ## 0.17.0 (2026-12-16)
 - **Checked automatic updates: the router installs only versions that passed their tests
   on GitHub.** Before, every push to `main` was installed within hours, and nothing tested

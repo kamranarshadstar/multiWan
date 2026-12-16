@@ -358,7 +358,21 @@ def test_give_back_restarts_old_services(tmp_path, monkeypatch):
     assert not lan.give_back()[0]
 
 
+class _FakeDnsmasq:
+    """Stands in for the real dnsmasq process (the test must not start a real DNS server,
+    and must pass on machines where dnsmasq is not installed)."""
+    pid, returncode = 4242, None
+    def poll(self): return self.returncode
+    def terminate(self): self.returncode = -15
+    def kill(self): self.returncode = -9
+    def wait(self, timeout=None): return self.returncode
+    def send_signal(self, sig): pass
+
+
 def test_taken_over_services_are_stopped_again_if_they_return(tmp_path, monkeypatch):
+    import multiwan.lan_manager as lm
+    started = []
+    monkeypatch.setattr(lm.subprocess, "Popen", lambda args, **kw: started.append(args) or _FakeDnsmasq())
     lan, r = _takeover_env(tmp_path, monkeypatch)
     assert lan.take_over()[0]
     r.running.add("unbound.service")
@@ -366,3 +380,4 @@ def test_taken_over_services_are_stopped_again_if_they_return(tmp_path, monkeypa
     lan._checked_external = False
     lan.ensure_dnsmasq()
     assert not lan.external and not r.running
+    assert started and started[-1][0] == "dnsmasq"  # MultiWAN's own dnsmasq is (re)started instead
